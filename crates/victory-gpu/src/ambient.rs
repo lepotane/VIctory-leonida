@@ -341,7 +341,7 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
-    float cap = air * max(lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far), 0.06);
+    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -457,55 +457,24 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
-    float around_luma = dot(cells[CELLS].rgb, LUMA);
-    float darkness = 1.0 - smoothstep(0.08, 1.20, around_luma);
-    found = lerp(found, cells[CELLS].rgb, 0.25) * level * open;
-    float found_luma = dot(found, LUMA);
-    if (extra1 > 0.0 && darkness > 0.0) {
-        float dark_boost = 1.0 + darkness * extra1 * saturate(1.0 - found_luma / 0.8);
-        found *= dark_boost;
-        found_luma = dot(found, LUMA);
-    }
-    float3 base_tint = float3(1.0, 0.98, 0.94);
-    float3 scene_tint = around_luma > 1e-4 ? clamp(cells[CELLS].rgb / around_luma, 0.75, 1.25) : base_tint;
-    float3 tint = lerp(base_tint, scene_tint, 0.30);
-    tint /= max(dot(tint, LUMA), 1e-4);
-    float eff_floor = max(unused, 0.18 * darkness * extra1);
-    if (eff_floor > 0.0) {
-        eff_floor *= (1.0 + 0.65 * darkness);
-        float ao_min = lerp(0.32, 0.52, darkness);
-        float shadow_ao = lerp(ao_min, 1.0, pow(saturate(open), 1.15));
-        float3 floor_light = tint * eff_floor * shadow_ao;
-        float knee = saturate(1.0 - found_luma / max(eff_floor * 3.0, 1e-4));
-        found = max(found, floor_light) + floor_light * (0.25 * knee);
-    }
-    if (extra0 > 0.5) {
-        light[p] = pack(found);
-        return;
-    }
+    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
-    if (any(isnan(was)) || any(isinf(was))) was = 0.0;
-    float was_luma = dot(was, LUMA);
-    float was_peak = max(was.r, max(was.g, was.b));
-    float was_min = min(was.r, min(was.g, was.b));
-    // Magenta and cold blue-violet spikes come from stale unraytraced probe
-    // memory; suppress them so night interiors and skin shadows stay clean.
-    bool magenta_garbage = (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02);
-    bool blue_violet_garbage = (was.b > 2.2 * max(was.r, was.g) && was.b > 0.02 && darkness > 0.25);
-    if (magenta_garbage || blue_violet_garbage) {
-        was = 0.0;
-        was_luma = 0.0;
-    } else if (was_peak > 2.5 * max(was_luma, 1e-4) && was_min < 0.15 * was_peak && darkness > 0.2) {
-        was = lerp(was, tint * was_luma, 0.75 * darkness);
-        was_luma = dot(was, LUMA);
-    }
+    // Magenta/violet garbage the probes' memory held (green far under red and
+    // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
+    // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
+    // sheet of paper in the prison cell; not an AMD-only fault.
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    // And the bluer kind of it (blue over 2.5x green and over red): left as
+    // a faint violet by the line above. The sky's light keeps green above
+    // 0.4x blue, sunsets keep blue low, so neither is touched.
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
-    float ref_luma = max(dot(found, LUMA), max(around_luma * level, eff_floor * 1.5));
-    float cap_mult = lerp(most, min(most, 2.0), darkness);
-    float top = max(ref_luma * cap_mult, 1e-6);
-    was *= min(1.0, top / max(was_luma, 1e-6));
-    light[p] = pack(max(was, found));
+    float top = max(dot(found, LUMA) * most, 1e-6);
+    float has = dot(was, LUMA);
+    was *= min(1.0, top / max(has, 1e-6));
+    float3 now = max(was, found);
+    light[p] = pack(now);
 }
 #endif
 "#;

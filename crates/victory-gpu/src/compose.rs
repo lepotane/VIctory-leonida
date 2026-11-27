@@ -10,8 +10,9 @@ use windows::core::{PCSTR, s};
 
 use crate::host::Host;
 
-/// Contrast-adaptive sharpening strength for the scene plane (`VICTORY_COMPOSE_SHARPEN`,
-/// 0.0..=1.0, default 0.0). Leaves the `over` UI plane untouched and sharp.
+/// Kept only to accept the old switches without failing the launcher; the
+/// final-frame grade is no longer applied (the fork blends the two planes).
+#[allow(dead_code)]
 fn sharpen() -> f32 {
     static SET: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *SET.get_or_init(|| {
@@ -23,7 +24,8 @@ fn sharpen() -> f32 {
     })
 }
 
-/// Dark-only shadow lift on the scene plane (`VICTORY_SHADOW_LIFT`, 0.0..=1.0, default 0.0).
+/// Kept only to accept the old switches without failing the launcher.
+#[allow(dead_code)]
 fn shadow_lift() -> f32 {
     static SET: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *SET.get_or_init(|| {
@@ -36,8 +38,7 @@ fn shadow_lift() -> f32 {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=2, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
-cbuffer Params : register(b0) { float sharpen_amount; float shadow_lift; };
+#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
@@ -52,32 +53,6 @@ V vs(uint id : SV_VertexID) {
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
-    if (sharpen_amount > 0.0) {
-        uint w, h;
-        scene.GetDimensions(w, h);
-        float2 px = 1.0 / float2(max(w, 1u), max(h, 1u));
-        float3 n = scene.SampleLevel(smooth_, v.uv + float2(0.0, -px.y), 0).rgb;
-        float3 so = scene.SampleLevel(smooth_, v.uv + float2(0.0, px.y), 0).rgb;
-        float3 we = scene.SampleLevel(smooth_, v.uv + float2(-px.x, 0.0), 0).rgb;
-        float3 ea = scene.SampleLevel(smooth_, v.uv + float2(px.x, 0.0), 0).rgb;
-        float3 mn = min(s.rgb, min(min(n, so), min(we, ea)));
-        float3 mx = max(s.rgb, max(max(n, so), max(we, ea)));
-        float3 amp = saturate(min(mn, 2.0 - mx) * rcp(max(mx, 1e-4)));
-        float3 weight = sqrt(amp) * (-0.125 * sharpen_amount);
-        float3 sharpened = (s.rgb + (n + so + we + ea) * weight) * rcp(max(1.0 + 4.0 * weight, 1e-4));
-        s.rgb = clamp(sharpened, mn, mx);
-    }
-    // Final-frame grade. This works on the finished scene colour, not on the
-    // title's probe/reflection buffers, so it cannot corrupt their data.
-    float3 c = max(s.rgb, 0.0);
-    float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
-    // Shadow lift: only the near-black range, starting at zero so true black
-    // is not left black; mid-tones are untouched (no fog in daylight).
-    if (shadow_lift > 0.0) {
-        float dark = 1.0 - smoothstep(0.0, 0.22, luma);
-        c = lerp(c, pow(max(c, 1e-5), 1.0 / (1.0 + shadow_lift)), dark * 0.85);
-    }
-    s.rgb = c;
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
     return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
 }
@@ -220,9 +195,7 @@ impl Composer {
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
-            let params = [sharpen().to_bits(), shadow_lift().to_bits()];
-            list.SetGraphicsRoot32BitConstants(0, 2, params.as_ptr().cast(), 0);
-            list.SetGraphicsRootDescriptorTable(1, gpu);
+            list.SetGraphicsRootDescriptorTable(0, gpu);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );

@@ -137,18 +137,19 @@ $turbo = [ordered]@{
     VICTORY_ACTIVATE_RAYS         = '1'
     VICTORY_BVH_MISS              = '1'
 
-    # Indirect Ambient Calibration, Night/Indoor Floor, Specular Cleaning, CAS Sharpen
-    VICTORY_AMBIENT               = '1.25'
-    VICTORY_AMBIENT_FLOOR         = '0.26'
-    VICTORY_AMBIENT_DARK          = '0.65'
+    # Indirect Ambient Calibration (fork defaults); the old floor, dark boost, CAS and shadow-lift grade are off
+    VICTORY_AMBIENT               = '0.8'
+    VICTORY_AMBIENT_FLOOR         = '0'
+    VICTORY_AMBIENT_DARK          = '0'
     VICTORY_AMBIENT_SHADE         = '0.70,0.65'
     VICTORY_AMBIENT_AIR           = '1.5'
     VICTORY_AMBIENT_MOST          = '2'
     VICTORY_AMBIENT_REFLECT       = '0.15'
     # Clean unraytraced reflections to prevent glowing eyes/glasses and dark-scene reflection spikes
     VICTORY_AMBIENT_REFLECT_CLEAN = '1'
-    VICTORY_COMPOSE_SHARPEN       = '0.50'
-    VICTORY_SHADOW_LIFT           = '0.12'
+    # Accepted for compatibility; the compose shader no longer applies either grade
+    VICTORY_COMPOSE_SHARPEN       = '0'
+    VICTORY_SHADOW_LIFT           = '0'
 
     # Top-left live FPS / Smooth Motion HUD (toggle anytime with F3)
     VICTORY_PANEL                 = $(if ($NoPanel) { '0' } else { '1' })
