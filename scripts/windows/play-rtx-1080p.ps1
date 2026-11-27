@@ -25,6 +25,7 @@ param(
     # Kept for compatibility; the HUD is off by default now.
     [switch]$NoPanel,
     [switch]$Panel,
+    [switch]$FpsLine,
     # Real ray-traced indirect light. Off by default on RTX (wave32 builder instability).
     [switch]$RT,
     # Extra geometry/body stability at ~5-7 FPS cost (VICTORY_RELAY=1, VICTORY_CARD_STEPS=0).
@@ -155,6 +156,8 @@ $turbo = [ordered]@{
 
     # Top-left live FPS / Smooth Motion HUD (off by default; -Panel or F3 to show)
     VICTORY_PANEL                 = $(if ($Panel) { '1' } else { '0' })
+    # "FPS AT THE TOP" line (off by default; -FpsLine or F1 menu to show)
+    VICTORY_FPS_LINE              = $(if ($FpsLine) { '1' } else { '0' })
 
     VICTORY_FRAME_INTERVAL_US     = $(if ($Cap60) { '16667' } else { '0' })
     VICTORY_SWAP_BUFFERS          = '3'
