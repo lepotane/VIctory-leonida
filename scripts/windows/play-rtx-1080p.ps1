@@ -22,7 +22,9 @@ param(
     # Driver frame interpolation at low base FPS (~5-15 FPS) can warp faces or cause
     # glowing eyes/artifacts; at ~18-24 native FPS it typically doubles smoothness cleanly.
     [switch]$SmoothMotion,
+    # Kept for compatibility; the HUD is off by default now.
     [switch]$NoPanel,
+    [switch]$Panel,
     # Real ray-traced indirect light. Off by default on RTX (wave32 builder instability).
     [switch]$RT,
     # Extra geometry/body stability at ~5-7 FPS cost (VICTORY_RELAY=1, VICTORY_CARD_STEPS=0).
@@ -151,8 +153,8 @@ $turbo = [ordered]@{
     VICTORY_COMPOSE_SHARPEN       = '0'
     VICTORY_SHADOW_LIFT           = '0'
 
-    # Top-left live FPS / Smooth Motion HUD (toggle anytime with F3)
-    VICTORY_PANEL                 = $(if ($NoPanel) { '0' } else { '1' })
+    # Top-left live FPS / Smooth Motion HUD (off by default; -Panel or F3 to show)
+    VICTORY_PANEL                 = $(if ($Panel) { '1' } else { '0' })
 
     VICTORY_FRAME_INTERVAL_US     = $(if ($Cap60) { '16667' } else { '0' })
     VICTORY_SWAP_BUFFERS          = '3'
@@ -235,7 +237,7 @@ if ($smoothLoaded -and -not $SmoothMotion) {
     Write-Host "Smooth Motion: INACTIVE" -ForegroundColor Green
 }
 Write-Host "Controls     : Enter=A | Backspace=B | Y=Y | X=X | Arrows=D-Pad | WASD=LS | IJKL=RS | Esc=Menu"
-Write-Host "Overlays     : F3 = Built-in FPS/HUD | Alt+R = NVIDIA Overlay (Smooth Motion OUT FPS)"
+Write-Host "Overlays     : F3 = Built-in FPS/HUD (off by default, -Panel to show) | Alt+R = NVIDIA Overlay (Smooth Motion OUT FPS)"
 Write-Host "Stderr Log   : $errLog"
 
 if ($Wait) {
