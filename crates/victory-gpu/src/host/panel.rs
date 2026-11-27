@@ -40,7 +40,7 @@ fn asked() -> bool {
 }
 
 /// Whether it is shown now.
-fn shown() -> &'static AtomicBool {
+pub(super) fn shown() -> &'static AtomicBool {
     static SHOWN: OnceLock<AtomicBool> = OnceLock::new();
     SHOWN.get_or_init(|| AtomicBool::new(asked()))
 }

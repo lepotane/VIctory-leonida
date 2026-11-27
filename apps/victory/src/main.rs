@@ -5,6 +5,10 @@
 
 mod census;
 mod inspect;
+#[cfg(windows)]
+mod native_1440p;
+#[cfg(windows)]
+mod play;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -127,6 +131,40 @@ enum Command {
         #[arg(long, hide = true)]
         these: Option<String>,
     },
+    /// Play: the title with this fork's settings. F1 in the game opens the
+    /// settings menu (DLSS, frame generation), F3 the stats panel.
+    #[cfg(windows)]
+    Play(play::Play),
+    /// Fetch NVIDIA's DLSS and frame generation files from NVIDIA's GitHub
+    /// (about 70 MB) to where `play` looks for them.
+    #[cfg(windows)]
+    GetDlss,
+    /// Fetch AMD's FSR 3 frame generation files from AMD's GitHub (about
+    /// 30 MB) to where `play` looks for them.
+    #[cfg(windows)]
+    GetFsr,
+    /// Fetch Microsoft's newer Direct3D 12 runtime (D3D12Core.dll) beside
+    /// this program (Windows 10).
+    #[cfg(windows)]
+    GetD3d12,
+    /// Print the highest shader model the default GPU runs here.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    ShaderModel,
+    /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
+    /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`).
+    #[cfg(windows)]
+    UpscalerCheck {
+        /// The output size, `<width>x<height>`.
+        #[arg(long, default_value = "2560x1440")]
+        output: String,
+        /// Make the host device and run DLSS on it.
+        #[arg(long)]
+        device: bool,
+        /// Present for three seconds with frame generation (with --device).
+        #[arg(long)]
+        present: bool,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -168,13 +206,28 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    let cli = Cli::parse();
+    // `play` puts its settings into the environment and names its log file
+    // before anything else is set up.
+    #[cfg(windows)]
+    if let Command::Play(options) = &cli.command {
+        let preload = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
+        let done = play::prepare(options).and_then(|ready| {
+            if preload {
+                play::preload(&ready.exe);
+            }
+            victory_core::logging::init("info");
+            let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
+            run::run(&ready.exe, Unimplemented::Trap, false, true, console)
+        });
+        return done;
+    }
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {
         return Ok(());
     }
-    let cli = Cli::parse();
     match cli.command {
         Command::Inspect {
             file,
@@ -216,6 +269,37 @@ fn main() -> Result<()> {
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        #[cfg(windows)]
+        Command::Play(_) => unreachable!("handled above"),
+        #[cfg(windows)]
+        Command::GetDlss => play::get_dlss(),
+        #[cfg(windows)]
+        Command::GetFsr => play::get_fsr(),
+        #[cfg(windows)]
+        Command::GetD3d12 => play::get_d3d12(),
+        #[cfg(windows)]
+        Command::ShaderModel => {
+            let model = victory_hle::streamline::highest_shader_model();
+            if let Some(core) = victory_hle::streamline::d3d12_core_path() {
+                println!("runtime {}", core.display());
+            }
+            match model {
+                Some((major, minor)) => println!("{major}.{minor}"),
+                None => println!("none"),
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        Command::UpscalerCheck { output, device, present } => {
+            let size = output
+                .split_once(['x', 'X'])
+                .and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]))
+                .ok_or_else(|| anyhow::anyhow!("--output {output}: not <width>x<height>"))?;
+            for line in victory_hle::streamline::check(size, device || present, present) {
+                println!("{line}");
+            }
+            Ok(())
+        }
         Command::Run {
             exe,
             unimplemented,
