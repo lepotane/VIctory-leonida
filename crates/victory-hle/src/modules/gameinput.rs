@@ -115,6 +115,15 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
+/// Whether the F1 settings menu takes input away from the title. The host
+/// suppresses keys on this flag. This port has no mouse device (`Source` has
+/// pads and keys only), so there are no mouse deltas or buttons to discard:
+/// the upstream mouse-suppression fix is a no-op here, and no virtual mouse
+/// is invented for it.
+fn menu_takes_input() -> bool {
+    victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
+}
+
 fn fallback(keys: &[KeyState]) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
@@ -1209,7 +1218,7 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             // The F1 settings menu takes the keyboard while it is shown.
-            if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+            if menu_takes_input() {
                 return Vec::new();
             }
             let mut down = scripted();
@@ -1538,6 +1547,17 @@ mod tests {
         let rest = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(rest), PadState::default());
         release(rest);
+    }
+
+    /// The F1 menu suppresses the input this port has: keys. Upstream also
+    /// discards a captured mouse sample, but there is no mouse source here
+    /// to apply it to, so this is the whole suppression.
+    #[test]
+    fn settings_menu_takes_input_and_no_mouse_device_exists() {
+        let was = victory_gpu::SETTINGS_MENU_OPEN.swap(true, Ordering::Relaxed);
+        assert!(menu_takes_input());
+        victory_gpu::SETTINGS_MENU_OPEN.store(was, Ordering::Relaxed);
+        assert_eq!(menu_takes_input(), was);
     }
 
     #[test]

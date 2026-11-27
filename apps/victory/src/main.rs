@@ -35,6 +35,21 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[allow(non_upper_case_globals)]
 pub static D3D12SDKVersion: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(614);
 
+/// `D3D12SDKPath`'s value: a pointer to a C string.
+#[cfg(windows)]
+#[repr(transparent)]
+pub struct SdkPath(*const std::ffi::c_char);
+// SAFETY: it points at a string literal, never written.
+#[cfg(windows)]
+unsafe impl Sync for SdkPath {}
+
+/// Where `D3D12Core.dll` is, from victory.exe's folder.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+#[used]
+#[allow(non_upper_case_globals)]
+pub static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr());
+
 /// The Agility SDK version of a `D3D12Core.dll` (its file version is
 /// `1.<sdk>.<patch>.0`, e.g. 1.614.1.0): from the file's VS_FIXEDFILEINFO.
 fn agility_version(dll: &[u8]) -> Option<u32> {
