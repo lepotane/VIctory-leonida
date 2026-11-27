@@ -70,6 +70,10 @@ Useful flags:
 - `-DisplayMode 1920x1080`: Sets display resolution reported to the title.
 - In-game overlays: `F3` toggles the built-in top-left FPS/VRAM panel; `Alt+R` shows NVIDIA Smooth Motion output FPS.
 
+### D3D12 runtime & home folder
+- A `D3D12` folder beside `victory.exe` (from `get-d3d12` or a repack) is used at the version of its `D3D12Core.dll`. Before v2026.11.27.4 that had to be 1.614; another version (1.618, 1.620) made Windows refuse Direct3D 12 with `0x887E0003`. Newer builds read the version from the file and ask Windows for it; if it is not an Agility SDK runtime, move the folder away.
+- Full C: drive? Set the home folder once: `setx VICTORY_HOME D:\victory`, then start victory.exe from a new window. Settings, saves, caches, logs and downloads go there instead of `%LOCALAPPDATA%\victory`. Move the old folder's contents there first to keep them.
+
 ---
 
 ## Performance Snapshot (`1920x1080`, Xbox Series S Profile)
