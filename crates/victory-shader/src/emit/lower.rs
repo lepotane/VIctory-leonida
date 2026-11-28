@@ -8914,6 +8914,20 @@ impl<'a> Lower<'a> {
                 const UNTRACKED: Why = "a select on an untracked mask";
                 let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
                     Some(m) => self.boolean(m, c)?,
+                    // A mask of all lanes or none, set by a scalar test:
+                    // each lane's bit is that test, on a wave of any size.
+                    // Only for a program made from pieces.
+                    None if self.made_from_pieces() => {
+                        let lo = mask.ok_or(UNTRACKED)?;
+                        let hi = match v.src.get(2) {
+                            Some(&Operand::Scalar { code, .. }) if self.x.native.wave64 => {
+                                inst.read(Reg::S(code + 1)).ok_or(UNTRACKED)?
+                            }
+                            _ => lo,
+                        };
+                        let m = self.x.st.uniform_bits(lo, hi).ok_or(UNTRACKED)?;
+                        self.boolean(m, c)?
+                    }
                     // A mask the code holds as a number (a constant bit
                     // pattern: every other lane, every other pair...):
                     // this lane's bit of it. Exact where host lanes are
@@ -8942,20 +8956,6 @@ impl<'a> Lower<'a> {
                         };
                         self.cross_lane(false)?;
                         self.lane_bit(c, lo, hi)
-                    }
-                    // A mask of all lanes or none, set by a scalar test:
-                    // each lane's bit is that test, on a wave of any size.
-                    // Only for a program made from pieces.
-                    None if self.made_from_pieces() => {
-                        let lo = mask.ok_or(UNTRACKED)?;
-                        let hi = match v.src.get(2) {
-                            Some(&Operand::Scalar { code, .. }) if self.x.native.wave64 => {
-                                inst.read(Reg::S(code + 1)).ok_or(UNTRACKED)?
-                            }
-                            _ => lo,
-                        };
-                        let m = self.x.st.uniform_bits(lo, hi).ok_or(UNTRACKED)?;
-                        self.boolean(m, c)?
                     }
                     None => return Err(UNTRACKED),
                 };
@@ -10774,6 +10774,35 @@ impl<'a> Lower<'a> {
             let x = l.operand(inst, &op.ok_or("an interpolation operand")?)?;
             Ok(l.as_float(x))
         };
+        // A constant input of a pixel program made from pieces holds no
+        // signature row: its value is DEFAULT_VAL in every lane. The two
+        // vertices are the same, so P10 and P20 are zero; a first half gives
+        // the constant and a second half keeps what it was given.
+        let held = match *interp {
+            Interp::Interpolated { attribute, .. }
+            | Interp::Vertex { attribute, .. }
+            | Interp::Weighted { attribute } => attribute,
+        };
+        if let Some(value) = crate::native::PsInput::default_value(held.row) {
+            if name.ends_with("_f16") || held.high {
+                return Err("a 16-bit read of a constant input");
+            }
+            let constant = crate::native::PsInput::default_channel(value, held.channel);
+            let x = match *interp {
+                Interp::Weighted { .. } if !name.starts_with("v_interp_p1") => {
+                    let old = match &inst.fields {
+                        Fields::Valu(v) => v.src.get(2).copied(),
+                        _ => Some(dst),
+                    };
+                    float(self, old)?
+                }
+                Interp::Vertex { vertex, .. } if vertex != 2 => self.s.m.f32(0f32.to_bits()),
+                _ => self.s.m.f32(constant.to_bits()),
+            };
+            let x = self.as_int(x);
+            self.write(inst, Reg::V(reg), x, None);
+            return Ok(());
+        }
         // What the result adds to the evaluated channel (a second half's
         // first half, when the halves evaluate on their own).
         let mut add = None;
