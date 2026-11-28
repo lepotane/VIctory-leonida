@@ -245,6 +245,25 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     Some(list)
 }
 
+/// Attaches a native acceleration-structure description to the guest list that
+/// recorded it. A thin front-end list gets its own local stream; every other
+/// list records onto a host list directly.
+#[cfg(windows)]
+pub(crate) fn queue_dxr_op(this: This, op: crate::dxr::DxrOp) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    if let Some(list) = host_list(this) {
+        list.push_dxr_op(op);
+        return true;
+    }
+    let front = thin::front_has_recording(this);
+    if front {
+        thin::queue_dxr_op(this, op);
+    }
+    front
+}
+
 /// The host side of a submitted list, taken from it: a queue that waits
 /// for a fence runs it later, and the title may reset the list meanwhile.
 /// With it go the upload memory and the dynamic descriptor slots its
