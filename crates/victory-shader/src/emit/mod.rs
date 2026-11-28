@@ -124,6 +124,13 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+
+/// Counter snapshot of the optional inline-query mode: trace programs seen,
+/// lifted, lifted with the opaque pre-shrink, and left on software, in order.
+pub fn dxr_counters() -> [u64; 4] {
+    let c = rayquery_lift::dxr_counts();
+    [c.trace, c.lifted, c.two_pass, c.fallback]
+}
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
@@ -1058,7 +1065,7 @@ fn emit_program(
         }
         _ => EarlyDepth::NotAsked,
     };
-    let l = lower::lower(&lower::Parts {
+    let parts = lower::Parts {
         native,
         p,
         st,
@@ -1068,7 +1075,16 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
-    })?;
+    };
+    // With the mode off, the software lowering below is the only path and is
+    // byte-for-byte the old translation. With it on, a trace program is
+    // counted and offered to the strict recogniser; a refusal leaves it on
+    // the software path rather than emitting a partial query.
+    if rayquery_lift::dxr_mode().enabled && lower::is_trace_program(p) {
+        rayquery_lift::note_trace();
+        let _ = lower::recognize_dxr_trace(&parts);
+    }
+    let l = lower::lower(&parts)?;
     let counted = match early {
         EarlyDepth::NotAsked => None,
         EarlyDepth::Given => Some(0),

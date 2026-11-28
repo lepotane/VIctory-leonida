@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
+use super::rayquery_lift::{AnyHitPlan, dxr_mode, note_fallback};
 use super::container::SigElement;
 use super::shader::{Shader, flags};
 use crate::ShaderError;
@@ -91,6 +92,55 @@ enum Stop {
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_counted(parts, counted_in_threads(parts))
+}
+
+/// Whether this program contains a console ray/node test: the set of programs
+/// counted for the optional inline-query mode. Counting happens only when the
+/// mode is on, so a default run pays no scan.
+pub(crate) fn is_trace_program(p: &crate::ir::Program) -> bool {
+    p.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| i.name().starts_with("image_bvh"))
+}
+
+/// The only route by which `VICTORY_DXR=1` may take a program off the
+/// software traversal. Everything the lift needs must be proven here; a
+/// missing proof is a fail-safe refusal, and the caller keeps the existing
+/// software lowering. No partial query is ever emitted for a doubted loop.
+pub(crate) fn recognize_dxr_trace(parts: &Parts) -> Option<AnyHitPlan> {
+    if !dxr_mode().enabled {
+        return None;
+    }
+    if parts.native.stage != HwStage::Cs {
+        note_fallback("not a compute trace program");
+        return None;
+    }
+    let sites = parts
+        .p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| i.name().starts_with("image_bvh"))
+        .count();
+    if sites != 1 {
+        note_fallback("trace loop has no single node-test site");
+        return None;
+    }
+    if !parts
+        .res
+        .bvh
+        .iter()
+        .any(|(_, nodes)| matches!(nodes, crate::resource::BvhNodes::Resource))
+    {
+        note_fallback("no bound acceleration-structure handle");
+        return None;
+    }
+    // The isolated lift needs a proof of the loop's any-hit accept and of the
+    // ray descriptor's live values. Neither follows from the console program's
+    // structure alone, so refuse instead of guessing at a partial query.
+    note_fallback("trace loop shape is not proven");
+    None
 }
 
 /// Replace NaN/Inf pixel color and float image stores with 0 (`VICTORY_NAN_SCRUB=1`; off by default).
