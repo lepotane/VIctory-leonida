@@ -434,6 +434,20 @@ mod tests {
         assert_eq!(size_of::<ComputeDesc>(), 0x48);
         assert_eq!(size_of::<GraphicsDesc>(), 0x108);
         assert_eq!(size_of::<Pair>(), 0x10);
+        // The shader-side reader and this builder must agree on all three
+        // sizes: a change on one side alone would read the pieces shifted.
+        let shader = victory_shader::native::pieces::COMPUTE_DESCRIPTOR;
+        assert_eq!(size_of::<ComputeDesc>(), shader);
+        assert_eq!(
+            size_of::<GraphicsDesc>(),
+            victory_shader::native::pieces::GRAPHICS_DESCRIPTOR
+        );
+        assert_eq!(COMPUTE_PACKET, victory_shader::native::pieces::COMPUTE_PACKET);
+        assert_eq!(
+            0x18,
+            victory_shader::native::pieces::COMPACT_HEADER,
+            "the part's four sizes must end where this builder writes its packet"
+        );
     }
 
     #[test]
