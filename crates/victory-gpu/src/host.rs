@@ -6040,12 +6040,6 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
-        // Native acceleration-structure builds are replayed here, on the
-        // submission thread, after the title's lists have finished recording
-        // and its dirty buffers have been put on the card. A host list carrying
-        // them joins this submission, behind the title's own lists.
-        crate::dxr::bind_submission_thread();
-        let _ = crate::dxr::record_submission(&mut lists, *submitted + 1);
         #[cfg(feature = "diagnostics")]
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
@@ -6057,6 +6051,10 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // Replay queued native acceleration-structure builds after `make_waiting()`
+        // so title lists in this submission never bind an unbuilt TLAS in `lists.last()`.
+        crate::dxr::bind_submission_thread();
+        let _ = crate::dxr::record_submission(&mut lists, *submitted + 1);
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
