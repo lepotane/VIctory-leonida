@@ -12,6 +12,12 @@
 //! Without the switch imports bind exactly as before and none of this code
 //! runs: no originals are kept, no module is identified, no bytes are read.
 //!
+//! Host bridge: with `VICTORY_DXR=1` (or `VICTORY_RT_NATIVE=1`) the four build,
+//! copy, prebuild and rehydrate entry points feed plain descriptions into
+//! `victory_gpu::dxr`'s host queue. The title's builder dispatch still runs in
+//! dual-run mode; `VICTORY_DXR_SUPPRESS_BUILDER=1` is the opt-in to skip it.
+//! Only the submission thread turns those records into device builds.
+//!
 //! The descriptions below are the console builder's own ABI. Their layout
 //! was established from traced calls, not from public headers: one build of
 //! a batch is 0x50 bytes, with a count at +0x30 and a pointer at +0x38 to
@@ -30,6 +36,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use victory_gpu::dxr;
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
 
@@ -193,9 +200,17 @@ fn enabled(v: Option<OsString>) -> bool {
     v.is_some_and(|v| v == "1")
 }
 
+/// The interposer is also bound by `VICTORY_DXR=1`, so the host bridge is
+/// reachable from the title's builder imports under either switch.
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| enabled(std::env::var_os("VICTORY_RT_NATIVE")))
+    *ON.get_or_init(|| enabled(std::env::var_os("VICTORY_RT_NATIVE")) || dxr::requested())
+}
+
+/// Whether the host bridge is active. Tested separately from `on` so the
+/// wrappers stay inert when neither switch is set, even if called directly.
+fn bridged() -> bool {
+    dxr::requested()
 }
 
 /// `VICTORY_RT_TRACE=1`: descriptions and counters are logged.
@@ -431,50 +446,66 @@ extern "system" fn destroy(this: *mut c_void) {
 /// records at `descs`. Under a trace the first few records and the facts
 /// they point at are logged as dwords, bounded by [`TRACE_RECORDS`].
 extern "system" fn build_batched(this: *mut c_void, list: *mut c_void, count: u32, descs: *const c_void) {
-    let Some(f) = original(BUILD) else { return };
-    if traced() && first(BUILD) {
-        let shown = (count as usize).min(TRACE_RECORDS);
-        let batch: Vec<BatchedDesc> = records(descs, RECORD_STRIDE, count as usize);
-        let facts: Vec<Vec<Fact>> = batch
-            .iter()
-            .take(shown)
-            .map(|d| records(d.facts as *const c_void, FACT_STRIDE, d.fact_count as usize))
-            .collect();
-        tracing::info!(
-            list = format_args!("{:#x}", list as usize),
-            descs = format_args!("{:#x}", descs as usize),
-            count,
-            stride = RECORD_STRIDE,
-            records = batch.len(),
-            ?batch,
-            ?facts,
-            "ray tracing interposer trace: batched build{}\n  first record's facts:{}",
-            dwords(peek(descs.cast(), shown * RECORD_STRIDE)),
-            dwords(peek(batch.first().map_or(std::ptr::null(), |d| d.facts as *const u8), TRACE_RECORDS * FACT_STRIDE))
-        );
+    // Dual-run keeps the title's dispatch by default; suppression is opt-in.
+    if !dxr::suppress_builder()
+        && let Some(f) = original(BUILD)
+    {
+        if traced() && first(BUILD) {
+            let shown = (count as usize).min(TRACE_RECORDS);
+            let batch: Vec<BatchedDesc> = records(descs, RECORD_STRIDE, count as usize);
+            let facts: Vec<Vec<Fact>> = batch
+                .iter()
+                .take(shown)
+                .map(|d| records(d.facts as *const c_void, FACT_STRIDE, d.fact_count as usize))
+                .collect();
+            tracing::info!(
+                list = format_args!("{:#x}", list as usize),
+                descs = format_args!("{:#x}", descs as usize),
+                count,
+                stride = RECORD_STRIDE,
+                records = batch.len(),
+                ?batch,
+                ?facts,
+                "ray tracing interposer trace: batched build{}\n  first record's facts:{}",
+                dwords(peek(descs.cast(), shown * RECORD_STRIDE)),
+                dwords(peek(batch.first().map_or(std::ptr::null(), |d| d.facts as *const u8), TRACE_RECORDS * FACT_STRIDE))
+            );
+        }
+        let started = Instant::now();
+        // SAFETY: the title's own function, with the title's arguments.
+        unsafe { std::mem::transmute::<*const (), Build>(f)(this, list, count, descs) };
+        note(BUILD, u64::from(count), started.elapsed());
     }
-    let started = Instant::now();
-    // SAFETY: the title's own function, with the title's arguments.
-    unsafe { std::mem::transmute::<*const (), Build>(f)(this, list, count, descs) };
-    note(BUILD, u64::from(count), started.elapsed());
+    // Plain descriptions only: the host queue is drained on the submission
+    // thread, never here on a VICTORY_THIN recording thread.
+    if bridged() {
+        dxr::enqueue_build_batched(list, count, descs.cast());
+    }
 }
 
 /// A structure copied from `source` to `dest`, recorded on `list`.
 extern "system" fn copy_structure(this: *mut c_void, list: *mut c_void, dest: u64, source: u64, mode: i32) {
-    let Some(f) = original(COPY) else { return };
-    if traced() && first(COPY) {
-        tracing::info!(
-            list = format_args!("{:#x}", list as usize),
-            dest = format_args!("{dest:#x}"),
-            source = format_args!("{source:#x}"),
-            mode,
-            "ray tracing interposer trace: copy"
-        );
+    // Dual-run keeps the title's dispatch by default; suppression is opt-in.
+    if !dxr::suppress_builder()
+        && let Some(f) = original(COPY)
+    {
+        if traced() && first(COPY) {
+            tracing::info!(
+                list = format_args!("{:#x}", list as usize),
+                dest = format_args!("{dest:#x}"),
+                source = format_args!("{source:#x}"),
+                mode,
+                "ray tracing interposer trace: copy"
+            );
+        }
+        let started = Instant::now();
+        // SAFETY: the title's own function, with the title's arguments.
+        unsafe { std::mem::transmute::<*const (), CopyAs>(f)(this, list, dest, source, mode) };
+        note(COPY, 1, started.elapsed());
     }
-    let started = Instant::now();
-    // SAFETY: the title's own function, with the title's arguments.
-    unsafe { std::mem::transmute::<*const (), CopyAs>(f)(this, list, dest, source, mode) };
-    note(COPY, 1, started.elapsed());
+    if bridged() {
+        dxr::enqueue_copy(list, dest, source, mode as u32);
+    }
 }
 
 /// The sizes a build of `inputs` needs at most, stored at `info`. The stream
@@ -486,11 +517,37 @@ extern "system" fn prebuild_info(
     stream: *const c_void,
     info: *mut PrebuildInfo,
 ) {
-    let Some(f) = original(PREBUILD) else { return };
-    let started = Instant::now();
-    // SAFETY: the title's own function, with the title's arguments.
-    unsafe { std::mem::transmute::<*const (), Prebuild>(f)(this, inputs, stream, info) };
-    note(PREBUILD, 1, started.elapsed());
+    if bridged() && dxr::suppress_builder() && !inputs.is_null() && !info.is_null() {
+        // SAFETY: the caller supplies one live inputs description and one
+        // result slot; both are plain integer structs with matching layouts.
+        if let Some(sizes) = dxr::prebuild_info(inputs.cast()) {
+            unsafe {
+                info.write(PrebuildInfo {
+                    result: sizes.result,
+                    scratch: sizes.scratch,
+                    update_scratch: sizes.update_scratch,
+                });
+            }
+            return;
+        }
+    }
+    if let Some(f) = original(PREBUILD) {
+        let started = Instant::now();
+        // SAFETY: the title's own function, with the title's arguments.
+        unsafe { std::mem::transmute::<*const (), Prebuild>(f)(this, inputs, stream, info) };
+        note(PREBUILD, 1, started.elapsed());
+    } else if bridged() && !inputs.is_null() && !info.is_null() {
+        // SAFETY: matching plain-integer layouts, one description and one slot.
+        if let Some(sizes) = dxr::prebuild_info(inputs.cast()) {
+            unsafe {
+                info.write(PrebuildInfo {
+                    result: sizes.result,
+                    scratch: sizes.scratch,
+                    update_scratch: sizes.update_scratch,
+                });
+            }
+        }
+    }
     if traced() && first(PREBUILD) {
         let asked = peek(inputs.cast(), size_of::<Inputs>())
             .chunks_exact(size_of::<Inputs>())
@@ -521,8 +578,15 @@ extern "system" fn rehydrate_batched(
     descs: *const BuildDesc,
     more: *const u64,
 ) -> i32 {
-    // E_NOTIMPL: without the title's function, say it was not done.
-    let Some(f) = original(REHYDRATE) else { return 0x8000_4001_u32 as i32 };
+    // E_NOTIMPL: without the title's function, say it was not done. The host
+    // bridge still records the extraction; the title's rehydrator normally
+    // runs first so packed structures are unpacked before we read them.
+    let Some(f) = original(REHYDRATE) else {
+        if bridged() {
+            dxr::enqueue_rehydrate_batched(list, count, descs.cast(), more);
+        }
+        return 0x8000_4001_u32 as i32;
+    };
     if traced() && first(REHYDRATE) {
         let builds: Vec<BuildDesc> = records(descs.cast(), size_of::<BuildDesc>(), count as usize);
         let extra = peek(more.cast(), TRACE_RECORDS * size_of::<u64>());
@@ -543,6 +607,9 @@ extern "system" fn rehydrate_batched(
     // SAFETY: the title's own function, with the title's arguments.
     let result = unsafe { std::mem::transmute::<*const (), Rehydrate>(f)(this, list, count, descs, more) };
     note(REHYDRATE, u64::from(count), started.elapsed());
+    if bridged() {
+        dxr::enqueue_rehydrate_batched(list, count, descs.cast(), more);
+    }
     if result < 0 {
         tracing::warn!(
             result = format_args!("{result:#x}"),
@@ -774,6 +841,63 @@ mod tests {
         assert_eq!(classify("other.dll", &dtor), None);
         assert_eq!(classify(dll, &dtor), Some(DESTROY));
         assert_eq!(classify(dll, &name("?Unrelated@Other@@QEAA@XZ")), None);
+        clear();
+    }
+
+    #[test]
+    fn host_bridge_layouts_match_the_dxr_descriptions() {
+        let _guard = locked();
+        assert_eq!(size_of::<Inputs>(), 0x18);
+        assert_eq!(size_of::<Inputs>(), size_of::<dxr::GuestBuildAsInputs>());
+        assert_eq!(size_of::<PrebuildInfo>(), size_of::<dxr::GuestPrebuildInfo>());
+        assert_eq!(offset_of!(Inputs, descs), offset_of!(dxr::GuestBuildAsInputs, descs));
+        assert_eq!(size_of::<BatchedDesc>(), RECORD_STRIDE);
+        assert_eq!(offset_of!(BatchedDesc, fact_count), FACT_COUNT_AT);
+        // The test process sets neither switch: dual-run binding and bridge are
+        // both off, so no title bytes can be read by the host path.
+        assert!(!on());
+        assert!(!bridged());
+        assert!(!dxr::requested());
+    }
+
+    #[test]
+    fn wrappers_stay_inert_when_the_bridge_is_off() {
+        let _guard = locked();
+        clear();
+        extern "system" fn build(_: *mut c_void, _: *mut c_void, _: u32, _: *const c_void) {}
+        extern "system" fn copy(_: *mut c_void, _: *mut c_void, _: u64, _: u64, _: i32) {}
+        extern "system" fn size(_: *mut c_void, _: *const Inputs, _: *const c_void, _: *mut PrebuildInfo) {}
+        extern "system" fn unpack(
+            _: *mut c_void,
+            _: *mut c_void,
+            _: u32,
+            _: *const BuildDesc,
+            _: *const u64,
+        ) -> i32 {
+            0
+        }
+        ORIGINALS[BUILD].store(build as *const () as usize, Relaxed);
+        ORIGINALS[COPY].store(copy as *const () as usize, Relaxed);
+        ORIGINALS[PREBUILD].store(size as *const () as usize, Relaxed);
+        ORIGINALS[REHYDRATE].store(unpack as *const () as usize, Relaxed);
+        let batch = vec![0u8; TRACE_RECORDS * RECORD_STRIDE];
+        build_batched(std::ptr::null_mut(), std::ptr::null_mut(), 8, batch.as_ptr().cast());
+        copy_structure(std::ptr::null_mut(), std::ptr::null_mut(), 0, 0, 0);
+        let inputs = Inputs { kind: 1, flags: 0, count: 1, layout: 0, descs: 0 };
+        let mut info = PrebuildInfo::default();
+        prebuild_info(std::ptr::null_mut(), &inputs, batch.as_ptr().cast(), &mut info);
+        assert_eq!(
+            rehydrate_batched(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                8,
+                batch.as_ptr().cast(),
+                batch.as_ptr().cast()
+            ),
+            0
+        );
+        assert_eq!(COUNTS.calls.iter().map(|c| c.load(Relaxed)).sum::<u64>(), 4);
+        assert_eq!(PEEKS.load(Relaxed), 0, "bridge off must not read title descriptions");
         clear();
     }
 }
