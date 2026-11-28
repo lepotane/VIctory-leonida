@@ -4475,6 +4475,34 @@ fn make_twinned(
             Some(Some(shadow.buffer.clone()))
         }
         View::Shader(resource, desc) => {
+            // A null resource with a raytracing-AS dimension names a guest
+            // TLAS. With native structures active it must point at the host
+            // structure that replaced it, not at the guest address.
+            if *resource == 0
+                && desc.is_some_and(|d| d[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32)
+                && crate::dxr::enabled()
+            {
+                let words = desc.unwrap();
+                let guest_tlas_va = u64::from(words[4]) | (u64::from(words[5]) << 32);
+                let Some((location, tlas)) = crate::dxr::tlas_srv(guest_tlas_va) else {
+                    return None;
+                };
+                let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_UNKNOWN,
+                    ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                            Location: location,
+                        },
+                    },
+                };
+                // SAFETY: a slot of our heap; `tlas` keeps the memory alive.
+                unsafe {
+                    device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&view), at);
+                }
+                return Some(Some(tlas));
+            }
             let resource = *resource as crate::object::This;
             if let Some(copy) = crate::resource::host_copy(resource) {
                 let texture = &copy.texture;
@@ -5281,6 +5309,30 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// A texture view that reads zeros with the dimension (and mip and array
 /// counts) of the title's description `words`; 2D if it names none.
 fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    // A null RTAS SRV still needs a *valid* structure address: a null VA here
+    // removes the device. The permanent empty TLAS is built at activation.
+    if words[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
+        && crate::dxr::enabled()
+    {
+        let Some(host) = host() else { return };
+        let location = crate::dxr::empty_tlas_srv().map_or(0, |(va, _)| va);
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                    Location: location,
+                },
+            },
+        };
+        // SAFETY: a slot of our heap; it points at our permanent empty TLAS.
+        unsafe {
+            host.device
+                .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at);
+        }
+        return;
+    }
     const TEXTURES: std::ops::RangeInclusive<u32> = 2..=10;
     if !TEXTURES.contains(&words[1]) {
         return null_view(at);

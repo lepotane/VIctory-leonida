@@ -833,7 +833,15 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
+        Ok(host) => {
+            // Native acceleration structures are opt-in. With the switch off
+            // no device interface is queried and no extra work is created.
+            if crate::dxr::requested() {
+                let _ = host.raytracing_tier_1_1();
+                crate::dxr::activate(&host.device, &host.queue);
+            }
+            Some(host)
+        }
         Err(e) => {
             tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
             None
@@ -4268,6 +4276,35 @@ impl Host {
         })
     }
 
+    /// Whether the host GPU supports acceleration structures at Tier 1.1 and
+    /// exposes the command interface; queried and logged once at activation.
+    pub(crate) fn raytracing_tier_1_1(&self) -> bool {
+        static TIER11: OnceLock<bool> = OnceLock::new();
+        *TIER11.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+            // SAFETY: writes `options` with the byte size passed.
+            let ok = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS5,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            }
+            .is_ok();
+            let has_device5 = self.device.cast::<ID3D12Device5>().is_ok();
+            let supported = ok
+                && options.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0
+                && has_device5;
+            tracing::info!(
+                supported,
+                tier = options.RaytracingTier.0,
+                has_device5,
+                "host DXR Tier 1.1 support (VICTORY_DXR)"
+            );
+            supported
+        })
+    }
+
     /// A new list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
         #[cfg(feature = "diagnostics")]
@@ -5189,6 +5226,9 @@ impl Host {
                     for &i in &flight.order {
                         read_backs_buffers(flight.lists[i].host());
                     }
+                    // SAFETY: our fence, queried after the wait that landed
+                    // this flight; its DXR buffers may be released now.
+                    crate::dxr::finish(unsafe { self.fence.GetCompletedValue() });
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
@@ -5603,6 +5643,9 @@ impl Host {
                             let _card = crate::timeline::card_wait(Some(*submitted));
                             WaitForSingleObject(self.event, INFINITE);
                             stood(waiting);
+                            // Flights in the air have landed: their acceleration-structure
+                            // buffers may go back to the pool now.
+                            crate::dxr::finish(*submitted);
                             working(true);
                         }
                         Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
@@ -5997,6 +6040,12 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
+        // Native acceleration-structure builds are replayed here, on the
+        // submission thread, after the title's lists have finished recording
+        // and its dirty buffers have been put on the card. A host list carrying
+        // them joins this submission, behind the title's own lists.
+        crate::dxr::bind_submission_thread();
+        let _ = crate::dxr::record_submission(&mut lists, *submitted + 1);
         #[cfg(feature = "diagnostics")]
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
@@ -6138,6 +6187,9 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
+        // The wait above has retired this submission's fence: DXR buffers and
+        // the command allocator may be dropped now, not before.
+        crate::dxr::finish(*submitted);
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
         let gpu = prepared.elapsed();
@@ -9278,6 +9330,7 @@ impl Meter {
         fresh_open_line(frames);
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
+        crate::dxr::log_stats(frames);
         card_clock_line(frames, ms);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
