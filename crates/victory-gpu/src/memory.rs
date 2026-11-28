@@ -423,6 +423,10 @@ impl Memory {
             failed(0);
             return false;
         };
+        // An arena is not given back: `shadow::by_address` puts it on the
+        // card only while the render targets still to come have room beside
+        // it (`crate::resource::by_address_room`); otherwise the side
+        // shaders see lies in the PC's memory and every ray crosses the bus.
         let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
             failed(1);
             // SAFETY: the reservation just made, which nothing else knows of.
