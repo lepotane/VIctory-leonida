@@ -849,10 +849,16 @@ impl Bits {
     }
 
     fn set(&self, block: usize) {
+        self.swap_on(block);
+    }
+
+    /// Sets it; whether it was set already (so too of a block outside the
+    /// address space, which has no bit).
+    fn swap_on(&self, block: usize) -> bool {
         use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
         let word = block / 64;
         let Some(place) = self.0.get(word / Bits::WORDS) else {
-            return;
+            return true;
         };
         if place.load(Acquire).is_null() {
             let piece: Box<BitsPiece> = Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Bits::WORDS]);
@@ -862,9 +868,8 @@ impl Bits {
                 drop(unsafe { Box::from_raw(piece) });
             }
         }
-        if let Some(piece) = self.piece(word) {
-            piece[word % Bits::WORDS].fetch_or(1 << (block % 64), SeqCst);
-        }
+        let bit = 1 << (block % 64);
+        self.piece(word).is_none_or(|piece| piece[word % Bits::WORDS].fetch_or(bit, SeqCst) & bit != 0)
     }
 
     /// Sixty-four of them.
@@ -968,6 +973,188 @@ static PROTECTED: Bits = Bits::new();
 /// the bit reads the bytes after.
 static BESIDE: Bits = Bits::new();
 
+/// The blocks a write fault is opening, or has opened, without the guards'
+/// lock, until the next holder of the lock has brought the guards' notes of
+/// them up to date ([`settle`]); the fault that sets a block's bit owns it,
+/// and a fault that finds it set goes the locked way. Such a block is told as
+/// written at every asking and left as it is: not made read-only, nor noted
+/// clean or published, nor counted read-only for another view of its page.
+///
+/// Why no write is missed: the fault sets this bit and [`BESIDE`]'s, and
+/// clears [`PUBLISHED`]'s, all before the block is writable. Until the notes
+/// are settled the guards may still have the block read-only and clean: who
+/// relies on those notes under the lock looks at this bit first, and who
+/// notes the block published looks at it after. The fault is settled under
+/// the lock by whoever takes it next, before anything else ([`guards`]).
+static OPENING: Bits = Bits::new();
+
+/// The other views of the pages of the blocks in [`OPENING`]: written by way
+/// of a view a fault opened, and read-only still. Told as written at every
+/// asking, and not noted clean or published, until the fault is settled.
+static TOLD: Bits = Bits::new();
+
+/// The blocks in `Guards::aliased`, for a fault that takes no lock: one that
+/// finds its block's bit here tells the other views of its page as written,
+/// as [`open`] does; one that does not opens its block alone. The bit is set
+/// before [`protect_alias`] looks at [`OPENING`]'s, and a fault sets that
+/// before it looks here: of a fault and a guard that counts the block
+/// read-only for another view, one sees the other.
+static ALIASED: Bits = Bits::new();
+
+/// A block a write fault opened without the guards' lock, when, the other
+/// views of its page it told as written ([`TOLD`]), and whether that fault's
+/// own protection change made the block writable. `false` when another fault
+/// had opened it and that was settled in between, so a guard taken since
+/// must be kept ([`settle`]).
+struct Opened {
+    block: usize,
+    at: std::time::Instant,
+    others: Vec<usize>,
+    took: bool,
+}
+
+/// Those whose notes are not settled yet ([`settle`]), and how many.
+static OPENED: Mutex<Vec<Opened>> = Mutex::new(Vec::new());
+static TO_SETTLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether a write fault opens a guarded block without the guards' lock.
+/// The locked way is the default here; `VICTORY_FAULT_UNLOCKED=1` turns the
+/// other way on. In either case the fix in [`settle`] applies: a fault that
+/// did not make the block writable itself leaves a guard taken since alone.
+fn unlocked() -> bool {
+    #[cfg(test)]
+    if UNLOCKED_IN_TEST.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FAULT_UNLOCKED").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`unlocked`], for this thread's faults.
+    static UNLOCKED_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Opens guarded block `block` for a write fault without the guards' lock
+/// ([`unlocked`]); whether it is writable now. `false`: the caller opens it
+/// under the lock, as before, with nothing changed here but what that does
+/// again (another thread is opening it, every view is to be opened, or its
+/// protection could not be changed).
+fn open_unlocked(block: usize) -> bool {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    if OPENING.swap_on(block) {
+        return false;
+    }
+    // (Looked at after the bit above is set: see `ALIASED`.)
+    let others: Vec<usize> = if ALIASED.any(block, block + 1) {
+        if !open_one_view() {
+            // Nothing done yet: as if the bit had never been set.
+            OPENING.clear(block);
+            return false;
+        }
+        crate::inplace::pages_of(block * BLOCK).into_iter().map(|page| page / BLOCK).filter(|&other| other != block).collect()
+    } else {
+        Vec::new()
+    };
+    // All told as written before the first can be.
+    for &other in &others {
+        TOLD.set(other);
+        BESIDE.set(other);
+    }
+    BESIDE.set(block);
+    for &other in &others {
+        PUBLISHED.clear(other);
+    }
+    PUBLISHED.clear(block);
+    put_count(block).store(0, Relaxed);
+    let at = std::time::Instant::now();
+    let mut old = 0;
+    // SAFETY: a block we made read-only.
+    let mut done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) } != 0;
+    // `old == PAGE_READWRITE`: another fault had already made it writable,
+    // and this one found it so; a guard taken since must be kept.
+    let took = !(done && old == PAGE_READWRITE);
+    if done && !matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+        // Not what we left there: other memory's, which keeps its protection.
+        // SAFETY: as above.
+        unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
+        done = false;
+    }
+    // After the protection: who settles it may let the block be guarded again.
+    {
+        let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+        opened.push(Opened { block, at, others, took });
+        TO_SETTLE.store(opened.len(), SeqCst);
+    }
+    done
+}
+
+/// Brings into the guards' notes the blocks faults opened without their lock
+/// ([`open_unlocked`]): as [`open`] and [`unguard`] do for a block a write
+/// fault opened, but for the protection, which is changed already. Done by
+/// whoever takes the lock, before anything else ([`guards`]).
+fn settle(g: &mut Guards) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if TO_SETTLE.load(SeqCst) == 0 {
+        return;
+    }
+    let opened = {
+        let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+        TO_SETTLE.store(0, SeqCst);
+        std::mem::take(&mut *opened)
+    };
+    for Opened { block, at, mut others, took } in opened {
+        if !took {
+            // Another fault opened this block and was settled in between, so
+            // a guard taken since is still the one that owns the memory.
+            // Leave it, its notes and PUBLISHED alone: clear only this
+            // entry's bits, or `unsettled` would stay true for ever.
+            for &other in &others {
+                TOLD.clear(other);
+            }
+            OPENING.clear(block);
+            continue;
+        }
+        if g.aliased.contains(block) {
+            if others.is_empty() {
+                // Guarded with its other views after the fault looked: they
+                // were not clean then, and are not now.
+                others = crate::inplace::pages_of(block * BLOCK)
+                    .into_iter()
+                    .map(|page| page / BLOCK)
+                    .filter(|&other| other != block)
+                    .collect();
+            }
+            g.unalias(block);
+        }
+        for &other in &others {
+            g.clean.remove(other);
+            PUBLISHED.clear(other);
+        }
+        if g.protected.remove(block) {
+            g.clean.remove(block);
+            PUBLISHED.clear(block);
+            PROTECTED.clear(block);
+        }
+        g.opened_at(block, at);
+        // (Another fault may have told the same views: they are not clean
+        // now, and its own block keeps them so, `protect_alias`.)
+        for &other in &others {
+            TOLD.clear(other);
+        }
+        OPENING.clear(block);
+    }
+}
+
+/// Whether a block of `[first, last)` is being opened by a fault without the
+/// guards' lock, or is another view of such a block's page, and the guards'
+/// notes of it are not settled yet.
+fn unsettled(first: usize, last: usize) -> bool {
+    OPENING.any(first, last) || TOLD.any(first, last)
+}
+
 /// How much was put into a block beside its guard since it was last told as
 /// written (`crate::titlewrite::MOST`), by a few bits of its number.
 static PUT: [std::sync::atomic::AtomicU32; 1 << 13] = [const { std::sync::atomic::AtomicU32::new(0) }; 1 << 13];
@@ -999,7 +1186,8 @@ pub(crate) fn guards_any(at: usize, len: usize) -> bool {
 /// `wrapping_add`). `weight`: how much of the block's share it is.
 pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> Beside {
     use std::sync::atomic::Ordering::Relaxed;
-    if !light() || !view_guard() || !PROTECTED.any(block, block + 1) {
+    // (Being opened by a fault that took no lock: guarded no more.)
+    if !light() || !view_guard() || !PROTECTED.any(block, block + 1) || OPENING.any(block, block + 1) {
         return Beside::Cannot;
     }
     let count = put_count(block);
@@ -1046,11 +1234,12 @@ pub(crate) fn opened_for_writing(at: usize) {
 fn publish(pages: &[usize]) {
     let g = guards();
     for &page in pages {
-        if g.clean.contains(page) || g.held.contains(page) {
+        if (g.clean.contains(page) || g.held.contains(page)) && !unsettled(page, page + 1) {
             PUBLISHED.set(page);
-            // (Put there since: whoever did clears the bit after this is
-            // set, or its own bit is found here.)
-            if BESIDE.any(page, page + 1) {
+            // (Put there since, or opened by a fault since: whoever did
+            // clears the bit after this is set, or its own bit is found
+            // here.)
+            if BESIDE.any(page, page + 1) || unsettled(page, page + 1) {
                 PUBLISHED.clear(page);
             }
         }
@@ -1390,6 +1579,17 @@ struct Guards {
 }
 
 impl Guards {
+    fn alias(&mut self, block: usize) {
+        ALIASED.set(block);
+        self.aliased.insert(block);
+    }
+
+    fn unalias(&mut self, block: usize) {
+        if self.aliased.remove(block) {
+            ALIASED.clear(block);
+        }
+    }
+
     fn left_alone(&self, block: usize) -> bool {
         self.kernel.iter().chain(&self.changing).any(|&(first, last)| (first..last).contains(&block))
     }
@@ -1401,6 +1601,11 @@ impl Guards {
 
     /// A write fault opened `block`.
     fn opened(&mut self, block: usize) {
+        self.opened_at(block, std::time::Instant::now());
+    }
+
+    /// A write fault opened `block` at `at` ([`settle`]).
+    fn opened_at(&mut self, block: usize, at: std::time::Instant) {
         const MANY: usize = 1 << 13;
         if self.opened.len() >= MANY {
             self.opened.retain(|_, at| at.elapsed().as_millis() < 50);
@@ -1409,7 +1614,7 @@ impl Guards {
             }
         }
         put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
-        self.opened.insert(block, std::time::Instant::now());
+        self.opened.insert(block, at);
     }
 }
 
@@ -1426,10 +1631,13 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
 });
 
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
-    if let Ok(g) = GUARDS.try_lock() {
-        return g;
-    }
-    waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner()))
+    let mut g = match GUARDS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner())),
+    };
+    settle(&mut g);
+    g
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
@@ -1695,7 +1903,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // clean.
     let mut written = Vec::new();
     for word in first / 64..last.div_ceil(64) {
-        let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
+        let known = (g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word)) & !OPENING.word(word) & !TOLD.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
     let mut run: Option<(usize, usize)> = None;
@@ -1709,6 +1917,15 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             // its own, and looked at anew below.
             drop(g);
             g = guards_timed();
+        }
+        // Opened by a fault that took no lock, or another view of such a
+        // block's page, and not settled yet: told as written, and left as it
+        // is (`OPENING`).
+        if unsettled(block, block + 1) {
+            if let Some((from, to)) = run.take() {
+                protect(&mut g, from, to);
+            }
+            continue;
         }
         // Told as written by this, and read by the caller after.
         if BESIDE.take(block) {
@@ -1829,7 +2046,7 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
         }
         #[cfg(feature = "diagnostics")]
         ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        g.aliased.insert(block);
+        g.alias(block);
         let mut covered = true;
         for other in others {
             covered &= protect_alias(g, other / BLOCK);
@@ -1850,7 +2067,12 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
 /// took it, [`open`] would have opened it. Whether it is read-only now.
 fn protect_alias(g: &mut Guards, block: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
-    g.aliased.insert(block);
+    g.alias(block);
+    // (After its `ALIASED` bit: a fault that did not see that one is seen
+    // here.) Being opened: writable, whatever the notes say.
+    if OPENING.any(block, block + 1) {
+        return false;
+    }
     if g.protected.contains(block) {
         return true;
     }
@@ -1979,7 +2201,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
     if !aliased.is_empty() {
         let one = open_one_view();
         for block in aliased {
-            g.aliased.remove(block);
+            g.unalias(block);
             for other in crate::inplace::pages_of(block * BLOCK) {
                 let other = other / BLOCK;
                 if one {
@@ -1988,7 +2210,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
                     PUBLISHED.clear(other);
                     continue;
                 }
-                g.aliased.remove(other);
+                g.unalias(other);
                 if !(first..last).contains(&other) && g.protected.contains(other) {
                     blocks.push(other);
                 }
@@ -2594,7 +2816,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
     }
     let aliased: Vec<usize> = g.aliased.range(range).collect();
     for block in aliased {
-        g.aliased.remove(block);
+        g.unalias(block);
     }
     g
 }
@@ -2647,6 +2869,22 @@ pub(crate) fn install() {
             && crate::titlewrite::store(unsafe { &mut *context }, at)
         {
             return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        if unlocked() && PROTECTED.any(block, block + 1) {
+            if open_unlocked(block) {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            // Another thread is opening it so: writable in a few
+            // microseconds, with no lock waited for.
+            let began = std::time::Instant::now();
+            while OPENING.any(block, block + 1) && began.elapsed().as_micros() < 100 {
+                if writable(at) {
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+                for _ in 0..64 {
+                    std::hint::spin_loop();
+                }
+            }
         }
         // Another thread may have opened the block since this one faulted
         // (then nothing waits for the lock), and a copy may have guarded it
@@ -3575,6 +3813,79 @@ mod tests {
         assert!(!writable(one));
         writing(one, 8);
         assert!(writable(one));
+        drop_views(section, &[one, two], BLOCK);
+    }
+
+    /// A late entry of a fault that found the block already writable must not
+    /// undo a guard taken since: the block stays read-only with its PROTECTED
+    /// bit and clean notes, and the other view the fault told as written keeps
+    /// its notes too. The title's next write still faults into the handler and
+    /// is reported at the next asking.
+    #[test]
+    fn a_late_fault_leaves_the_guard_taken_since() {
+        let (section, one, two) = two_views(BLOCK);
+        let block = |view: usize| view / BLOCK;
+        assert_eq!(guard(one, one + BLOCK), Some(vec![block(one)]));
+        assert_eq!(guard(two, two + BLOCK), Some(vec![block(two)]));
+        assert!(!writable(one) && !writable(two));
+        {
+            let g = guards();
+            assert!(g.protected.contains(block(one)) && g.protected.contains(block(two)));
+            assert!(g.clean.contains(block(one)) && g.clean.contains(block(two)));
+        }
+        assert!(PROTECTED.any(block(one), block(one) + 1) && PROTECTED.any(block(two), block(two) + 1));
+        assert!(!OPENING.any(block(two), block(two) + 1) && !unsettled(block(two), block(two) + 1));
+
+        // The entry of a fault that found the block already writable, settled
+        // after this guard was taken: its own protection change did nothing,
+        // so the memory is still read-only. As `open_unlocked` does, tell the
+        // other view as written and mark both views beside a guard, clearing
+        // PUBLISHED, before queuing the entry.
+        assert!(!OPENING.swap_on(block(two)));
+        TOLD.set(block(one));
+        BESIDE.set(block(one));
+        BESIDE.set(block(two));
+        PUBLISHED.clear(block(one));
+        PUBLISHED.clear(block(two));
+        {
+            let mut opened = OPENED.lock().unwrap();
+            opened.push(Opened {
+                block: block(two),
+                at: std::time::Instant::now(),
+                others: vec![block(one)],
+                took: false,
+            });
+            TO_SETTLE.store(opened.len(), std::sync::atomic::Ordering::SeqCst);
+        }
+        assert!(unsettled(block(one), block(one) + 1));
+        assert!(unsettled(block(two), block(two) + 1));
+        assert!(!writable(two));
+        {
+            // Whoever takes the lock next settles it: only this entry's bits
+            // go; the guard taken since keeps its notes at both views.
+            let g = guards();
+            assert!(g.protected.contains(block(two)) && g.clean.contains(block(two)));
+            assert!(g.protected.contains(block(one)) && g.clean.contains(block(one)));
+            assert!(PROTECTED.any(block(two), block(two) + 1) && PROTECTED.any(block(one), block(one) + 1));
+            assert!(!TOLD.any(block(one), block(one) + 1));
+            assert!(!unsettled(block(one), block(one) + 1));
+            assert!(!OPENING.any(block(two), block(two) + 1) && !unsettled(block(two), block(two) + 1));
+        }
+        assert!(!writable(one) && !writable(two), "the guard taken since is still there");
+
+        // The block is still ours: a genuine fault opens it, and the next
+        // asking reports it once and then nothing.
+        UNLOCKED_IN_TEST.set(true);
+        // SAFETY: the guarded view, opened by the handler.
+        unsafe { ((two + 16) as *mut u8).write(2) };
+        UNLOCKED_IN_TEST.set(false);
+        assert!(writable(two));
+        {
+            let g = guards();
+            assert!(!g.protected.contains(block(two)) && !PROTECTED.any(block(two), block(two) + 1));
+        }
+        assert_eq!(guard(one, one + BLOCK), Some(vec![block(one)]));
+        assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         drop_views(section, &[one, two], BLOCK);
     }
 

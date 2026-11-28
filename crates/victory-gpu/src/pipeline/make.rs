@@ -48,6 +48,9 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// The last title frame a draw asked for it and found it not made
+    /// ([`newest`]).
+    asked_frame: AtomicU64,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -181,6 +184,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
+            asked_frame: AtomicU64::new(0),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -284,10 +288,38 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
+        let frame = crate::frame::current();
+        p.asked_frame.store(frame, Ordering::Relaxed);
         start(p, REQUESTED);
-        wait(p, crate::frame::current());
+        if p.graphics.is_none() && compute_waits() {
+            // Made here, or waited for while a worker makes it. A dispatch
+            // that misses its budget is not drawn again in a later frame.
+            p.make();
+        } else {
+            wait(p, frame);
+        }
     }
     p.made.get()?.as_ref()
+}
+
+/// Whether a dispatch waits for its compute pipeline until it is made,
+/// whatever the frame's budget ([`wait_budget`]); a draw still waits within
+/// the budget and is dropped while its pipeline is not there.
+///
+/// A dropped draw is drawn again in the next frame. A dropped dispatch may
+/// not be: some compute passes run once, when a scene changes, and what they
+/// leave is read for as long as the scene lasts. A wait of seconds once (the
+/// pipeline library has it on the next run) against a picture wrong until
+/// the scene ends.
+/// On by default; `VICTORY_PIPELINE_COMPUTE_WAIT=0` restores the old
+/// within-budget wait.
+fn compute_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| compute_wait_from(std::env::var_os("VICTORY_PIPELINE_COMPUTE_WAIT").as_deref()))
+}
+
+fn compute_wait_from(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -468,7 +500,7 @@ impl Queue {
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
+            p = newest(&mut self.requested).or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -480,6 +512,37 @@ impl Queue {
         let p = p?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)
+    }
+}
+
+/// `VICTORY_PIPELINE_NOW_FIRST=1`: of the requested pipelines, the first one
+/// a draw of this frame or the one before asked for, else the oldest. In the
+/// order asked alone, a cold library had the world's requests waiting behind
+/// requests of scenes the title had already left. Off (the default): in the
+/// order asked, as before.
+fn now_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| now_first_from(std::env::var_os("VICTORY_PIPELINE_NOW_FIRST").as_deref()))
+}
+
+fn now_first_from(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// Takes a requested pipeline: the newest of this frame or the one before
+/// when asked, or the oldest as before.
+fn newest(list: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
+    if !now_first() {
+        return list.pop_front();
+    }
+    pick_newest(list, crate::frame::current().saturating_sub(1))
+}
+
+fn pick_newest(list: &mut VecDeque<Arc<Pending>>, since: u64) -> Option<Arc<Pending>> {
+    let at = list.iter().position(|p| p.asked_frame.load(Ordering::Relaxed) >= since);
+    match at {
+        Some(at) => list.remove(at),
+        None => list.pop_front(),
     }
 }
 
@@ -650,9 +713,64 @@ mod tests {
         let p = Arc::new(p);
 
         assert!(!super::super::library::wanted_early(&p.key));
-        assert!(ready(&p).is_none());
+        let made = ready(&p);
+        if compute_waits() {
+            // A compute pipeline is made on the asking thread
+            // (`VICTORY_PIPELINE_COMPUTE_WAIT`, on by default): nothing waits
+            // for the next launch.
+            assert!(p.made.get().is_some());
+            assert!(made.is_none(), "no shaders: made, but no host pipeline");
+            return;
+        }
+        assert!(made.is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
+    }
+
+    /// The switches keep their documented values: the compute wait is off
+    /// only at exactly `0`, the priority order on only at exactly `1`.
+    #[test]
+    fn pipeline_switches_take_only_their_documented_values() {
+        use std::ffi::OsStr;
+        assert!(compute_wait_from(None));
+        assert!(compute_wait_from(Some(OsStr::new(""))));
+        assert!(compute_wait_from(Some(OsStr::new("1"))));
+        assert!(!compute_wait_from(Some(OsStr::new("0"))));
+        assert!(!now_first_from(None));
+        assert!(!now_first_from(Some(OsStr::new("0"))));
+        assert!(!now_first_from(Some(OsStr::new("2"))));
+        assert!(!now_first_from(Some(OsStr::new(" 1"))));
+        assert!(now_first_from(Some(OsStr::new("1"))));
+    }
+
+    /// Of requested pipelines, the one a recent frame asked for goes first
+    /// when asked; without the switch, the oldest goes first.
+    #[test]
+    fn the_last_asked_pipeline_goes_first_when_asked() {
+        let of = |frame| {
+            let p = Pending::new(Vec::new(), None);
+            p.asked_frame.store(frame, Ordering::Relaxed);
+            Arc::new(p)
+        };
+        let (old, recent, newest) = (of(1), of(9), of(10));
+        let mut list = VecDeque::from(vec![old.clone(), recent.clone(), newest.clone()]);
+        assert!(Arc::ptr_eq(&pick_newest(&mut list, 9).unwrap(), &recent));
+        assert!(Arc::ptr_eq(&list[0], &old) && Arc::ptr_eq(&list[1], &newest));
+
+        let mut list = VecDeque::from(vec![old.clone(), recent.clone(), newest.clone()]);
+        assert!(Arc::ptr_eq(&pick_newest(&mut list, 11).unwrap(), &old), "none recent");
+
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&old, REQUESTED), Some(true));
+        assert_eq!(queue.push(&recent, REQUESTED), Some(true));
+        assert_eq!(queue.push(&newest, REQUESTED), Some(true));
+        let first = queue.pop(false, 1).unwrap();
+        if now_first() {
+            assert!(Arc::ptr_eq(&first, &newest));
+        } else {
+            assert!(Arc::ptr_eq(&first, &old));
+        }
+        while queue.pop(false, 1).is_some() {}
     }
 
     #[test]
