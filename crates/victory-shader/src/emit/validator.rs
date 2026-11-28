@@ -219,3 +219,59 @@ impl Drop for Validator {
         unsafe { release(self.object) };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// `dxil.dll` rejects two elements of one row with different modes;
+    /// `Shader::finish` has to settle the mode before it builds the parts.
+    #[test]
+    #[cfg(windows)]
+    fn packed_row_interpolation_validates() {
+        let Ok(mut validator) = super::Validator::load(super::Validator::default_path().as_deref())
+        else {
+            eprintln!("no dxil.dll; validation skipped");
+            return;
+        };
+        let mut shader = super::super::shader::Shader::new(true);
+        let element = |name: &str, kind, comp, interp, row, col, cols, usage| {
+            super::super::container::SigElement {
+                name: name.into(),
+                index: 0,
+                kind,
+                comp,
+                interp,
+                row: Some(row),
+                col,
+                cols,
+                usage,
+                half: false,
+            }
+        };
+        // The front face and a float share row 7: they must agree on a mode.
+        shader.inputs.push(element("TEXCOORD", 0, 9, 2, 7, 0, 1, 1));
+        shader.inputs.push(element("SV_IsFrontFace", 13, 5, 1, 7, 1, 1, 1));
+        shader.outputs.push(element("SV_Target", 16, 9, 0, 0, 0, 4, 15));
+        let b = shader.entry;
+        for (c, v) in [1.0f32, 0.5, 0.25, 1.0].into_iter().enumerate() {
+            let args = [
+                shader.m.i32(0),
+                shader.m.i32(0),
+                shader.m.i8(c as u8),
+                shader.m.f32(v.to_bits()),
+            ];
+            shader.op(
+                b,
+                "storeOutput.f32",
+                super::super::bitcode::Attr::NoUnwind,
+                shader.t.void,
+                5,
+                &args,
+            );
+        }
+        shader.m.terminate(b, super::super::bitcode::Term::Ret);
+        let dxil = shader.finish();
+        // ISG1 carries no interpolation mode; PSV0 does, and dxil.dll reads
+        // it. A disagreement in row 7 is exactly the error this guards.
+        validator.validate(&mut dxil.clone()).unwrap();
+    }
+}
