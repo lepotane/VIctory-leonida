@@ -1045,6 +1045,18 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// With the switch off the swap chain format is the one the old path
+    /// chose: no 10-bit buffer unless HDR is active.
+    #[test]
+    fn sdr_output_format_is_unchanged() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        assert_eq!(super::output_format(false, false, DXGI_FORMAT_R8G8B8A8_UNORM), Some(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert_eq!(super::output_format(false, true, DXGI_FORMAT_R16G16B16A16_FLOAT), Some(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert_eq!(super::output_format(false, false, DXGI_FORMAT_R16G16B16A16_FLOAT), Some(DXGI_FORMAT_R16G16B16A16_FLOAT));
+        assert_eq!(super::output_format(false, false, DXGI_FORMAT_R10G10B10A2_UNORM), Some(DXGI_FORMAT_R10G10B10A2_UNORM));
+        assert_eq!(super::output_format(true, false, DXGI_FORMAT_R8G8B8A8_UNORM), Some(DXGI_FORMAT_R10G10B10A2_UNORM));
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -8996,6 +9008,19 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+/// The swap chain's format, kept pure so the SDR default is testable: with
+/// HDR off it is exactly the old choice (8-bit for two planes, the source's
+/// family for one), only `VICTORY_HDR` asks for the 10-bit PQ buffer.
+fn output_format(hdr: bool, composited: bool, format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    if hdr {
+        Some(DXGI_FORMAT_R10G10B10A2_UNORM)
+    } else if composited {
+        Some(DXGI_FORMAT_R8G8B8A8_UNORM)
+    } else {
+        swap_format(format)
+    }
+}
+
 const BUFFERS: u32 = 2;
 
 fn parse_swap_buffers(raw: Option<&str>) -> u32 {
@@ -9400,6 +9425,8 @@ impl Host {
 
     /// Shows `texture`, optionally alpha-compositing a second `overlay` plane
     /// over it (Series S two-plane presentation), and returns them to their states.
+    /// The planes' colour spaces are not known on this way in
+    /// ([`Host::present_planes_with`] takes them).
     pub(crate) fn present_planes(
         &self,
         texture: &ID3D12Resource,
@@ -9407,26 +9434,75 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        self.present_planes_with(texture, state, overlay, [crate::hdr::UNKNOWN_SPACE; 2], frame)
+    }
+
+    /// [`Host::present_planes`] with the colour space the title gave each
+    /// plane (`spaces`: the console's value for the base plane and the
+    /// overlay, or `hdr::UNKNOWN_SPACE`). They only matter with `VICTORY_HDR`:
+    /// then the swap chain is HDR10 and every plane but a single one that is
+    /// already PQ goes through the composer. Saved frames are not written in
+    /// that mode (`capture` refuses frames that are not 8-bit).
+    pub(crate) fn present_planes_with(
+        &self,
+        texture: &ID3D12Resource,
+        state: u32,
+        overlay: Option<(&ID3D12Resource, u32)>,
+        spaces: [u32; 2],
+        frame: u64,
+    ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
+        // SAFETY: a live overlay resource.
+        let over_desc = overlay.map(|(over, _)| unsafe { over.GetDesc() });
         let planes = overlay.and_then(|(over, over_state)| {
-            // SAFETY: a live overlay resource.
-            let over_desc = unsafe { over.GetDesc() };
             Some((
                 over,
                 D3D12_RESOURCE_STATES(over_state as i32),
                 crate::compose::view(&desc)?,
-                crate::compose::view(&over_desc)?,
+                crate::compose::view(over_desc.as_ref()?)?,
             ))
         });
-        let format = if planes.is_some() {
-            DXGI_FORMAT_R8G8B8A8_UNORM
+        // HDR10 output (`VICTORY_HDR`, off by default): the swap chain is
+        // R10G10B10A2 whatever the planes are, and anything that is not a
+        // single plane already in PQ is converted by the composer.
+        let hdr = crate::hdr::active();
+        let over_format = over_desc.as_ref().map_or(desc.Format, |d| d.Format);
+        if crate::hdr::asked() {
+            crate::hdr::note_planes(1 + overlay.is_some() as u32, spaces, [desc.Format, over_format]);
+        }
+        let base_space = crate::hdr::plane_space(spaces[0], desc.Format);
+        let over_space = crate::hdr::plane_space(spaces[1], over_format);
+        let hdr_compose = hdr && !(overlay.is_none() && crate::hdr::passthrough(base_space, desc.Format));
+        // The base plane's view when it is converted alone (no overlay).
+        // (also when only the overlay's view failed: the title's frame still shows)
+        let single = if hdr_compose && planes.is_none() {
+            crate::compose::view(&desc)
         } else {
-            let Some(format) = swap_format(desc.Format) else {
-                tracing::warn!(format = desc.Format.0, "cannot present this format");
-                return None;
-            };
-            format
+            None
+        };
+        if hdr_compose && planes.is_none() && single.is_none() {
+            // a plain copy of an unrelated format into the HDR10 buffer would be invalid
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    format = desc.Format.0,
+                    overlay_format = over_format.0,
+                    "HDR10 output cannot convert these planes; nothing shown"
+                );
+            }
+            return None;
+        }
+        // (overlay if any, base view, overlay view): what the composer is given.
+        let compose_in = match planes {
+            Some((over, over_state, base_fmt, over_fmt)) => {
+                Some((Some((over, over_state)), base_fmt, over_fmt))
+            }
+            None => single.map(|base_fmt| (None, base_fmt, base_fmt)),
+        };
+        let Some(format) = output_format(hdr, compose_in.is_some(), desc.Format) else {
+            tracing::warn!(format = desc.Format.0, "cannot present this format");
+            return None;
         };
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
@@ -9441,13 +9517,15 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
-        if planes.is_some() && p.composer.is_none() {
+        if compose_in.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    // a lone plane that must be converted has no plainer way to be shown
+                    overlay?;
+                    return self.present_planes_with(texture, state_u32, None, spaces, frame);
                 }
             }
         }
@@ -9472,6 +9550,10 @@ impl Host {
                         p.composer = None;
                     }
                     (p.width, p.height, p.format) = (width, height, format);
+                    // a format change may reset the colour space on some drivers (a guess); setting it again is cheap
+                    if hdr {
+                        crate::hdr::set_swap_chain(&p.swap_chain);
+                    }
                     tracing::info!(
                         width,
                         height,
@@ -9487,13 +9569,14 @@ impl Host {
                 }
             }
         }
-        if planes.is_some() && p.composer.is_none() {
+        if compose_in.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    overlay?;
+                    return self.present_planes_with(texture, state_u32, None, spaces, frame);
                 }
             }
         }
@@ -9529,14 +9612,18 @@ impl Host {
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
-            let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
-                copy.keep(over);
+            let composed = if let Some((over_in, base_fmt, over_fmt)) = compose_in {
+                if let Some((over, _)) = over_in {
+                    copy.keep(over);
+                }
                 if let Some(composer) = p.composer.as_mut() {
                     let mut pre = Vec::with_capacity(3);
                     if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                         pre.push(transition(texture, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                     }
-                    if over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                    if let Some((over, over_state)) = over_in
+                        && over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                    {
                         pre.push(transition(over, over_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                     }
                     pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
@@ -9546,15 +9633,22 @@ impl Host {
                         self,
                         compose_slot,
                         list,
-                        [(texture, base_fmt), (over, over_fmt)],
+                        [(texture, base_fmt), (over_in.map_or(texture, |o| o.0), over_fmt)],
                         &back,
                         (width, height),
+                        hdr.then(|| crate::hdr::Compose {
+                            base: base_space,
+                            over: over_space,
+                            over_on: over_in.is_some(),
+                            paper_nits: crate::hdr::paper_white_nits(),
+                        }),
                     ) {
                         copy.close();
                         drop(back);
                         drop(presenter);
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
-                        return self.present_planes(texture, state_u32, None, frame);
+                        overlay?;
+                        return self.present_planes_with(texture, state_u32, None, spaces, frame);
                     }
                     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !ONCE.swap(true, Ordering::Relaxed) {
@@ -9562,16 +9656,24 @@ impl Host {
                             frame,
                             width,
                             height,
+                            hdr,
                             base_format = base_fmt.0,
                             overlay_format = over_fmt.0,
-                            "display output: compositing two planes (overlay active)"
+                            "{}",
+                            if hdr && over_in.is_none() {
+                                "display output: converting one plane to HDR10"
+                            } else {
+                                "display output: compositing two planes (overlay active)"
+                            }
                         );
                     }
                     let mut post = Vec::with_capacity(3);
                     if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
                         post.push(transition(texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state));
                     }
-                    if over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                    if let Some((over, over_state)) = over_in
+                        && over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                    {
                         post.push(transition(over, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, over_state));
                     }
                     post.push(transition(
@@ -9692,12 +9794,25 @@ impl Host {
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
             // Frame generation: the frame's markers, constants and tags.
+            // Planes we converted or blended are not in the back buffer's
+            // colour space, so they must not be tagged (the guide wants the
+            // hudless and interface tags in the same space as the back buffer).
+            let hdr_blend = composed && hdr && (overlay.is_some() || !crate::hdr::passthrough(base_space, desc.Format));
+            if hdr_blend {
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        "HDR10 output converts or blends the planes: frame generation reads the composed frame, without the interface tagged"
+                    );
+                }
+            }
             let presenting = crate::streamline::present_begins(
                 frame,
                 crate::streamline::Planes {
                     base: (texture, state.0 as u32),
-                    overlay: overlay.filter(|_| composed),
+                    overlay: overlay.filter(|_| composed && !hdr_blend),
                     size: [width, height],
+                    hdr_blend,
                 },
             );
             let called = crate::streamline::present_called(&presenting);
@@ -9816,6 +9931,10 @@ impl Host {
                     ),
                 }
             };
+            // HDR10 output (`VICTORY_HDR`): colour space and metadata for the chain just made
+            if crate::hdr::active() {
+                crate::hdr::set_swap_chain(&swap_chain);
+            }
             if tearing {
                 let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             }
