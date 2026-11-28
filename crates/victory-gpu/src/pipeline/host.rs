@@ -593,6 +593,10 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        // Give every static sampler its place in the driver's table before
+        // the first root signature that holds one (`sampler_order`): the
+        // same places in every start, so the driver's cache can answer.
+        super::sampler_order::before(&host.device, &samplers);
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
