@@ -451,6 +451,8 @@ struct Lower<'a> {
     ray_queries: Vec<V>,
     /// Optional Pass 1 opaque-only (`CULL_NON_OPAQUE`) `RayQuery` handle per `rq_group`.
     ray_queries_opaque: Vec<Option<V>>,
+    /// Early-extracted Pass 1 state of two-pass loops, keyed by loop index.
+    two_pass_post: HashMap<usize, (usize, super::rayquery_lift::TwoPassPost)>,
     /// Lazy candidate triangle queries (`RayT`, `Bary`, `FrontFace`) materialized on demand.
     cand_inputs: HashMap<Value, (V, super::rayquery_lift::CandidateInput)>,
     /// Per-DXIL-block cache of materialized lazy candidate queries.
@@ -1188,10 +1190,21 @@ fn own_bits_on() -> bool {
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+/// wave, the view heap's limit, where the raw twins of its views start, what it
+/// writes for the console's own hardware, and the native-DXR protocol switches
+/// that change the lifted DXIL.
+pub fn host_settings() -> [u32; 5] {
+    let opt_flags = u32::from(super::native_rt_twopass_state()) << 8
+        | u32::from(super::native_rt_fno_mode() & 0x3) << 9
+        | u32::from(super::native_rt_fbt_split_mask()) << 12
+        | u32::from(native_rt_mirror_tlas_on()) << 20;
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        opt_flags,
+    ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1249,6 +1262,44 @@ pub(super) fn host_max_wave() -> u32 {
         return lanes;
     }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `FrontBackTrack` against a cull-enabled mirror TLAS needs a host that builds
+/// the twin AS. This fork's host does not, so the path stays off unless a host
+/// with that protocol opts in; tests override it per thread.
+pub(super) fn native_rt_mirror_tlas_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NATIVE_RT_MIRROR_TLAS.get() {
+        return on;
+    }
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook for `super::native_rt_twopass_state`, for this thread only.
+    pub(super) static TEST_NATIVE_RT_TWOPASS_STATE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test hook for `super::native_rt_fno_mode`, for this thread only.
+    pub(super) static TEST_NATIVE_RT_FNO_MODE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// Test hook for `super::native_rt_fbt_split_mask`, for this thread only.
+    pub(super) static TEST_NATIVE_RT_FBT_SPLIT_MASK: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// Test hook for `native_rt_mirror_tlas_on`, for this thread only.
+    pub(super) static TEST_NATIVE_RT_MIRROR_TLAS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn test_native_rt_twopass_state() -> Option<bool> {
+    TEST_NATIVE_RT_TWOPASS_STATE.get()
+}
+
+#[cfg(test)]
+pub(super) fn test_native_rt_fno_mode() -> Option<u8> {
+    TEST_NATIVE_RT_FNO_MODE.get()
+}
+
+#[cfg(test)]
+pub(super) fn test_native_rt_fbt_split_mask() -> Option<u8> {
+    TEST_NATIVE_RT_FBT_SPLIT_MASK.get()
 }
 
 #[cfg(test)]
@@ -1877,6 +1928,7 @@ impl<'a> Lower<'a> {
             idom: Vec::new(),
             ray_queries: Vec::new(),
             ray_queries_opaque: Vec::new(),
+            two_pass_post: HashMap::new(),
             cand_inputs: HashMap::new(),
             cand_cache: HashMap::new(),
         }
@@ -2505,6 +2557,7 @@ impl<'a> Lower<'a> {
             .filter_map(|rl| rl.tlas_root_load)
             .collect();
         self.ray_meta_loads.clear();
+        self.two_pass_post.clear();
         let mut ray_skipped_insts: HashSet<Site> = HashSet::new();
         let mut ray_anyhit_tail: HashMap<usize, usize> = HashMap::new();
         for (idx, rl) in ray_loops.iter().enumerate() {
@@ -2572,10 +2625,10 @@ impl<'a> Lower<'a> {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
         }
-        // Allocate one `RayQuery` handle per group in the entry block so every
-        // handle dominates both the preserved any-hit blocks and the post-loop
-        // metadata queries. Eligible closest-hit loops also get a Pass 1
-        // `CULL_NON_OPAQUE` handle for the `tMax` pre-shrink.
+        // One `RayQuery` handle per group in the entry block so every handle
+        // dominates both the preserved any-hit blocks and the post-loop metadata
+        // queries. Two-pass paths reuse that handle: their Pass 1 fields are
+        // extracted before Pass 2 starts, as in the native DXR protocol.
         self.ray_queries.clear();
         self.ray_queries_opaque.clear();
         let entry_dxil_blk = self.block[order[0]].expect("entry block");
@@ -2586,37 +2639,44 @@ impl<'a> Lower<'a> {
             .unwrap_or(0);
         let mut group_flags: Vec<Option<u32>> = vec![None; num_groups];
         let mut group_two_pass: Vec<bool> = vec![super::native_rt_two_pass(); num_groups];
-        for rl in &ray_loops {
-            let f = match rl.ray_flags {
-                super::rayquery_lift::RayInput::Const(f) => f,
-                _ => 0,
-            };
+        let mut loop_early_fields: Vec<Option<Vec<super::rayquery_lift::EarlyQ1Field>>> =
+            vec![None; ray_loops.len()];
+        let mut loop_fbt_split: Vec<bool> = vec![false; ray_loops.len()];
+        let mut loop_fbt_mirror: Vec<bool> = vec![false; ray_loops.len()];
+        let fbt_split_mask = super::native_rt_fbt_split_mask();
+        for (idx, rl) in ray_loops.iter().enumerate() {
+            let f = super::rayquery_lift::effective_const_ray_flags(rl).unwrap_or(0);
             group_flags[rl.rq_group] = Some(match group_flags[rl.rq_group] {
                 Some(prev) => prev & f,
                 None => f,
             });
-            group_two_pass[rl.rq_group] &= super::rayquery_lift::is_two_pass_eligible(rl);
+            let two_pass = super::native_rt_two_pass()
+                && super::rayquery_lift::is_two_pass_eligible(rl);
+            group_two_pass[rl.rq_group] &= two_pass;
+            loop_fbt_mirror[idx] = super::rayquery_lift::is_front_back_mirror_tlas_eligible(rl);
+            loop_fbt_split[idx] = !loop_fbt_mirror[idx]
+                && super::rayquery_lift::is_front_back_mask_split_eligible(rl);
+            if two_pass || loop_fbt_split[idx] {
+                let meta_dwords: Vec<_> = rl
+                    .committed_meta_loads
+                    .iter()
+                    .map(|&(site, kind)| {
+                        (kind, p.blocks[site.0].insts[site.1].writes.len())
+                    })
+                    .collect();
+                loop_early_fields[idx] = Some(super::rayquery_lift::collect_early_q1_fields(
+                    rl,
+                    &meta_dwords,
+                ));
+            }
         }
         let mut group_q2_flags: Vec<u32> = Vec::with_capacity(num_groups);
-        let mut group_q1_flags: Vec<u32> = Vec::with_capacity(num_groups);
         for g in 0..num_groups {
             let base_fl = group_flags[g].unwrap_or(0);
-            if group_flags[g].is_some() && group_two_pass[g] {
-                let q1_fl = base_fl | super::rayquery_lift::ray_flag::CULL_NON_OPAQUE;
-                let q2_fl = base_fl | super::rayquery_lift::ray_flag::CULL_OPAQUE;
-                self.ray_queries
-                    .push(self.s.allocate_ray_query(entry_dxil_blk, q2_fl));
-                self.ray_queries_opaque
-                    .push(Some(self.s.allocate_ray_query(entry_dxil_blk, q1_fl)));
-                group_q2_flags.push(q2_fl);
-                group_q1_flags.push(q1_fl);
-            } else {
-                self.ray_queries
-                    .push(self.s.allocate_ray_query(entry_dxil_blk, base_fl));
-                self.ray_queries_opaque.push(None);
-                group_q2_flags.push(base_fl);
-                group_q1_flags.push(0);
-            }
+            self.ray_queries
+                .push(self.s.allocate_ray_query(entry_dxil_blk, base_fl));
+            self.ray_queries_opaque.push(None);
+            group_q2_flags.push(base_fl);
         }
         let mut pending_anyhits: HashMap<usize, super::rayquery_lift::PendingAnyHit> =
             HashMap::new();
@@ -2724,7 +2784,7 @@ impl<'a> Lower<'a> {
                 }
                 let inputs = super::rayquery_lift::ResolvedRayInputs {
                     rq: self.ray_queries[rl.rq_group],
-                    rq_opaque: self.ray_queries_opaque[rl.rq_group],
+                    two_pass_early_fields: loop_early_fields[idx].clone(),
                     tlas,
                     active_ray,
                     origin,
@@ -2734,7 +2794,8 @@ impl<'a> Lower<'a> {
                     instance_mask,
                     ray_flags,
                     group_const_flags: group_q2_flags[rl.rq_group],
-                    group_opaque_const_flags: group_q1_flags[rl.rq_group],
+                    fbt_split_mask: if loop_fbt_split[idx] { fbt_split_mask } else { 0 },
+                    fbt_mirror_tlas: loop_fbt_mirror[idx],
                     init_min_front_t,
                     anyhit_inits,
                     anyhit_entry_dxil,
@@ -2750,6 +2811,9 @@ impl<'a> Lower<'a> {
                 );
                 for (val, dxil_v) in emitted.outs {
                     self.vals.insert(val, Val::I32(dxil_v));
+                }
+                if let Some(tp) = emitted.two_pass_post {
+                    self.two_pass_post.insert(idx, (rl.exit_block, tp));
                 }
                 self.tail[rl.exit_pred] = Some(emitted.tail);
                 if let super::rayquery_lift::RayLoopKind::AnyHit(ah) = &rl.kind
@@ -5918,15 +5982,31 @@ impl<'a> Lower<'a> {
         if let Some(&meta) = self.ray_meta_loads.get(&(b, i)) {
             let guard = self.guard(b, i).map_err(|w| unsupported(offset, w))?;
             let rq = self.ray_queries[meta.loop_idx];
-            let vals = if !meta.candidate
+            let i32t = self.s.t.i32;
+            let n = inst.writes.len();
+            // Two-pass loops release `rq` before Pass 2, so post-loop metadata
+            // must read the early-extracted Pass 1 fields on the Pass 1 edge.
+            let early = if !meta.candidate
                 && meta.kind != super::rayquery_lift::RayMetaKind::BlasBaseZero
-                && let Some(q1) = self.ray_queries_opaque[meta.loop_idx]
-            {
-                let i32t = self.s.t.i32;
-                let n = inst.writes.len();
+                && !matches!(
+                    meta.kind,
+                    super::rayquery_lift::RayMetaKind::TriFetchBasisT
+                        | super::rayquery_lift::RayMetaKind::TriFetchBasisB
+                        | super::rayquery_lift::RayMetaKind::TriFetchZero3
+                ) {
+                self.two_pass_post.get(&meta.loop_idx).and_then(|(exit, tp)| {
+                    if self.dominates(*exit, b) {
+                        Some((tp.q2_hit, tp.q1_fields.clone()))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            let vals = if let Some((q2_hit, fields)) = early {
                 let orig = self.cur;
                 let b_q2 = self.s.m.new_block();
-                let b_q1_check = self.s.m.new_block();
                 let b_q1 = self.s.m.new_block();
                 let b_join = self.s.m.new_block();
                 let mut zero_edge: Option<usize> = None;
@@ -5938,52 +6018,24 @@ impl<'a> Lower<'a> {
                 } else {
                     orig
                 };
-                let one = self.s.m.i32(1);
-                let s2 = self.s.ray_query_state_i32(
-                    check_blk,
-                    super::shader::rq_op::COMMITTED_STATUS,
-                    rq,
-                );
-                let use_q2 = self.s.m.cmp(check_blk, pred::EQ, s2, one);
-                self.s
-                    .m
-                    .terminate(check_blk, Term::CondBr(use_q2, b_q2, b_q1_check));
+                self.s.m.terminate(check_blk, Term::CondBr(q2_hit, b_q2, b_q1));
 
-                let v2 = super::rayquery_lift::emit_ray_meta_load(
-                    &mut self.s,
-                    b_q2,
-                    rq,
-                    false,
-                    meta.kind,
-                    n,
+                let (b_q2_end, v2) = super::rayquery_lift::emit_ray_meta_load(
+                    &mut self.s, b_q2, rq, false, meta.kind, n, None,
                 );
-                self.s.m.terminate(b_q2, Term::Br(b_join));
+                self.s.m.terminate(b_q2_end, Term::Br(b_join));
 
-                let s1 = self.s.ray_query_state_i32(
-                    b_q1_check,
-                    super::shader::rq_op::COMMITTED_STATUS,
-                    q1,
-                );
-                let use_q1 = self.s.m.cmp(b_q1_check, pred::EQ, s1, one);
-                self.s
-                    .m
-                    .terminate(b_q1_check, Term::CondBr(use_q1, b_q1, b_join));
-
-                let v1 = super::rayquery_lift::emit_ray_meta_load(
-                    &mut self.s,
-                    b_q1,
-                    q1,
-                    false,
-                    meta.kind,
-                    n,
-                );
-                self.s.m.terminate(b_q1, Term::Br(b_join));
+                let (b_q1_end, v1) = super::rayquery_lift::resolve_early_q1_meta(
+                    &mut self.s, b_q1, &fields, meta.kind, n, None,
+                )
+                .expect("early q1 field pre-extracted");
+                self.s.m.terminate(b_q1_end, Term::Br(b_join));
 
                 let zero = self.s.m.i32(0);
                 let mut merged = Vec::with_capacity(n);
                 for k in 0..n {
                     let phi = self.s.m.phi(b_join, i32t);
-                    let mut inc = vec![(v2[k], b_q2), (v1[k], b_q1), (zero, b_q1_check)];
+                    let mut inc = vec![(v2[k], b_q2_end), (v1[k], b_q1_end)];
                     if let Some(ze) = zero_edge {
                         inc.push((zero, ze));
                     }
@@ -5993,14 +6045,17 @@ impl<'a> Lower<'a> {
                 self.cur = b_join;
                 merged
             } else {
-                super::rayquery_lift::emit_ray_meta_load(
+                let (next_blk, v) = super::rayquery_lift::emit_ray_meta_load(
                     &mut self.s,
                     self.cur,
                     rq,
                     meta.candidate,
                     meta.kind,
-                    inst.writes.len(),
-                )
+                    n,
+                    None,
+                );
+                self.cur = next_blk;
+                v
             };
             for (&(reg, _), x) in inst.writes.iter().zip(vals) {
                 self.write(inst, reg, x, guard);

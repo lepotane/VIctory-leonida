@@ -77,6 +77,26 @@ pub const MEMORY_PAGES: u32 = 1 << 21;
 pub const MEMORY_READ_ONLY: u32 = 1 << 31;
 /// Dwords of the [`SLOT_FAULTS`] buffer.
 pub const MEMORY_FAULTS: u32 = 4096;
+
+// Protocol constants of the native DXR normal table (`rayquery_lift`). This
+// fork still uses slot 251 for view addresses, so the normal-table reads stay
+// disabled until the host binds a separate root SRV; the constants are kept in
+// sync with the upstream protocol so an enabled host can use them as-is.
+/// Root SRV slot reserved upstream for packed hit-triangle normals.
+pub const SLOT_DXR_NORMALS: u8 = 251;
+/// Packed octahedral fallback word `(0, 0, 1)` at normal-table word 0.
+#[allow(dead_code)] // used by the host normal-table builder when that SRV is bound
+pub const DXR_NORMALS_FALLBACK: u32 = 0x8000_8000;
+/// Instance-map words reserved per active TLAS slot.
+pub const DXR_NORMALS_TLAS_STRIDE: u32 = 16_384;
+/// Maximum concurrent active TLAS instance-map slots.
+pub const DXR_NORMALS_MAX_TLAS: u32 = 8;
+/// First word of the per-BLAS geometry offset table.
+pub const DXR_NORMALS_GEOM_BASE: u32 = 1 + DXR_NORMALS_MAX_TLAS * DXR_NORMALS_TLAS_STRIDE;
+/// First word of the packed octahedral normal data.
+pub const DXR_NORMALS_DATA_BASE: u32 = 524_288;
+/// Total `u32` words of the normal table.
+pub const DXR_NORMALS_WORDS: u32 = 16_777_216;
 /// `RootType::Other` code of a user-data dword the host computes: the view
 /// heap slot of the memory copies' views ([`SLOT_MEMORY`]).
 pub const USER_MEMORY_BASE: u32 = 0x100;

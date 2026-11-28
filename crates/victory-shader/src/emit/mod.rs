@@ -160,6 +160,110 @@ pub fn native_rt_two_pass() -> bool {
     })
 }
 
+/// Whether two-pass `tMax` pre-shrink also covers closest-hit `AnyHit` loops
+/// carrying `state_vars` (`VICTORY_DXR_TWOPASS_STATE=0` disables; on by default).
+/// Part of the translation: the shader cache keys on it.
+pub fn native_rt_twopass_state() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::test_native_rt_twopass_state() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_DXR_TWOPASS_STATE")
+            .or_else(|| std::env::var_os("VICTORY_NATIVE_RT_TWOPASS_STATE"))
+            .is_none_or(|v| v != "0")
+    })
+}
+
+/// How `FORCE_NON_OPAQUE` `AnyHit` loops are lifted (`VICTORY_DXR_FNO_MODE`):
+/// `0` leaves them on the software BVH, `1` (this fork's default) lifts them
+/// directly, `2` uses the native protocol's speculative opaque Pass 1. Mode 2
+/// needs Lower-side Pass 1 bridge lowering, which this fork does not have
+/// yet; selecting it here leaves DXIL blocks unclosed. The value is still part
+/// of the translation cache key, so a host that gains that lowering can opt in.
+pub fn native_rt_fno_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = lower::test_native_rt_fno_mode() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("VICTORY_DXR_FNO_MODE")
+            .ok()
+            .or_else(|| std::env::var("VICTORY_NATIVE_RT_FNO_MODE").ok());
+        match raw.as_deref().map(str::trim) {
+            Some("0") => 0,
+            Some("2") => 2,
+            _ => 1,
+        }
+    })
+}
+
+/// Opt-in legacy two pure-opaque `FrontBackTrack` traces (`CULL_BACK` +
+/// `CULL_FRONT`). Off by default: this fork's host does not build cull-enabled
+/// mirror TLASes, and hardware ignores face-cull flags on double-sided geometry.
+pub fn native_rt_fbt_two_pass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("VICTORY_DXR_FBT_TWOPASS")
+            .ok()
+            .or_else(|| std::env::var("VICTORY_NATIVE_RT_FBT_TWOPASS").ok());
+        raw.as_deref().map(str::trim) == Some("1")
+    })
+}
+
+/// Instance-mask bit used by the fallback 3-pass `FrontBackTrack`. The native
+/// protocol pairs it with a host `cull_mask_cfg` that tags `TRIANGLE_CULL_DISABLE`
+/// instances; this fork has no such host constant, so the default is `0` (off)
+/// and the value must be opted into explicitly.
+pub fn native_rt_fbt_split_mask() -> u8 {
+    #[cfg(test)]
+    if let Some(m) = lower::test_native_rt_fbt_split_mask() {
+        return m;
+    }
+    static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        parse_fbt_split_mask(
+            std::env::var("VICTORY_DXR_FBT_SPLIT_MASK")
+                .ok()
+                .or_else(|| std::env::var("VICTORY_NATIVE_RT_FBT_SPLIT_MASK").ok())
+                .as_deref(),
+        )
+    })
+}
+
+fn parse_fbt_split_mask(raw: Option<&str>) -> u8 {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    let parsed = if let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        v.parse::<u32>().ok()
+    };
+    match parsed {
+        Some(0) | None => 0,
+        Some(1) => 0x80,
+        Some(n) => (n & 0xFF) as u8,
+    }
+}
+
+/// Whether hit-normal table reads are available. The native protocol uses root
+/// SRV 251 for them; this fork still maps that slot to view addresses, so the
+/// path stays off until the host binds a distinct normal table.
+pub fn native_rt_normals() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_DXR_NORMALS")
+            .ok()
+            .or_else(|| std::env::var("VICTORY_NATIVE_RT_NORMALS").ok())
+            .as_deref()
+            .map(str::trim)
+            == Some("1")
+    })
+}
+
 /// A substring filter over the container digest (`VICTORY_DXR_FILTER`);
 /// unset or empty selects every program.
 pub fn native_rt_matches(hash_hex: &str) -> bool {
@@ -529,6 +633,12 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
+    // Native DXR protocol switches that change lifted DXIL, including their
+    // per-thread test overrides.
+    out.push(u8::from(native_rt_twopass_state()));
+    out.push(native_rt_fno_mode());
+    out.push(native_rt_fbt_split_mask());
+    out.push(u8::from(lower::native_rt_mirror_tlas_on()));
     out
 }
 
