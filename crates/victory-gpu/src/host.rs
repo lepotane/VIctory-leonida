@@ -1219,6 +1219,9 @@ pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    /// Native acceleration-structure descriptions recorded on this list, in
+    /// command order. Each is prepared for `card_before` when it is appended.
+    dxr_ops: Mutex<Vec<crate::dxr::DxrOp>>,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -4416,6 +4419,7 @@ impl Host {
                 allocator,
                 list,
                 deferred: Mutex::default(),
+                dxr_ops: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
@@ -6077,7 +6081,8 @@ impl Host {
         // Replay queued native acceleration-structure builds after `make_waiting()`
         // so title lists in this submission never bind an unbuilt TLAS in `lists.last()`.
         crate::dxr::bind_submission_thread();
-        let _ = crate::dxr::record_submission(&mut lists, *submitted + 1);
+        let dxr_ops: Vec<_> = runs.iter().flat_map(|list| list.dxr_ops()).collect();
+        let _ = crate::dxr::record_submission(&mut lists, *submitted + 1, dxr_ops);
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
@@ -6111,6 +6116,7 @@ impl Host {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
+            crate::dxr::cross_queue_sync(&self.queue);
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -6208,6 +6214,7 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
+        crate::dxr::cross_queue_sync(&self.queue);
         // The wait above has retired this submission's fence: DXR buffers and
         // the command allocator may be dropped now, not before.
         crate::dxr::finish(*submitted);
@@ -6779,6 +6786,7 @@ impl HostList {
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
+        self.dxr_ops.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7293,6 +7301,18 @@ impl HostList {
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Attaches a native acceleration-structure description to this list and
+    /// schedules the refreshes its guest buffers need before submission.
+    pub(crate) fn push_dxr_op(&self, op: crate::dxr::DxrOp) {
+        crate::dxr::prepare_list_op(self, &op);
+        self.dxr_ops.lock().unwrap_or_else(|e| e.into_inner()).push(op);
+    }
+
+    /// Takes this list's descriptions for the submission being prepared.
+    pub(crate) fn dxr_ops(&self) -> Vec<crate::dxr::DxrOp> {
+        std::mem::take(&mut *self.dxr_ops.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.

@@ -64,6 +64,9 @@ pub(crate) fn wanted() -> bool {
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    /// Native acceleration-structure descriptions in command order, handed
+    /// over with the words of the same chunk.
+    dxr_ops: Vec<crate::dxr::DxrOp>,
     closed: bool,
     submitted: bool,
 }
@@ -84,6 +87,16 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
+        self.dxr_ops.clear();
+    }
+
+    /// Appends a native DXR operation at this exact place in the stream.
+    fn put_dxr_op(&mut self, op: crate::dxr::DxrOp) {
+        if self.closed || self.recording.is_none() {
+            return;
+        }
+        self.dxr_ops.push(op);
+        self.put(DXR_OP, &[]);
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -137,10 +150,11 @@ impl Front {
         }
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
+        let dxr_ops = std::mem::take(&mut self.dxr_ops);
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
             let mut inner = held(&recording.inner);
-            inner.chunks.push_back(words);
+            inner.chunks.push_back((words, dxr_ops));
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
@@ -189,7 +203,7 @@ pub(crate) struct Recording {
 
 #[derive(Default)]
 struct Inner {
-    chunks: VecDeque<Vec<u64>>,
+    chunks: VecDeque<(Vec<u64>, Vec<crate::dxr::DxrOp>)>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
@@ -231,19 +245,21 @@ impl Recording {
     /// Translates what there is.
     fn run(&self) {
         loop {
-            let (chunk, back) = {
+            let (chunk, chunk_dxr_ops, back) = {
                 let mut inner = held(&self.inner);
-                let Some(chunk) = inner.chunks.pop_front() else {
+                let Some((chunk, chunk_dxr_ops)) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
                     return;
                 };
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
                 }
-                (chunk, inner.back as This)
+                (chunk, chunk_dxr_ops, inner.back as This)
             };
             let began = std::time::Instant::now();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let (calls, closed) = translate(back, &chunk, chunk_dxr_ops, || {
+                self.abandoned.load(Acquire)
+            });
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut inner = held(&self.inner);
@@ -265,7 +281,14 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+        give_back(
+            inner
+                .chunks
+                .drain(..)
+                .map(|(words, _)| words)
+                .chain(std::mem::take(&mut inner.kept))
+                .collect(),
+        );
         if inner.back != 0 {
             if !inner.closed {
                 // Left in the middle.
@@ -364,6 +387,22 @@ fn front<'a>(this: This) -> &'a mut Front {
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time.
     unsafe { &mut (*this.cast_mut().cast::<List>()).thin }
+}
+
+/// Queues a native DXR operation onto a thin front-end list's local stream,
+/// without taking the global description mutex.
+pub(super) fn queue_dxr_op(this: This, op: crate::dxr::DxrOp) {
+    front(this).put_dxr_op(op);
+}
+
+/// Whether a thin front-end recording is open on this list.
+pub(super) fn front_has_recording(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: the title passes one of our lists.
+    let front = unsafe { &(*this.cast::<List>()).thin };
+    front.recording.is_some()
 }
 
 /// An argument as a word.
@@ -471,6 +510,9 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 /// Work of ours (`super::external`), boxed.
 const EXTERNAL: u64 = after(17);
+/// A native acceleration-structure description whose arguments are carried
+/// beside the stream, not inside it.
+const DXR_OP: u64 = after(18);
 
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
@@ -696,8 +738,14 @@ extern "system" fn copy_texture_region_x(
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+fn translate(
+    list: This,
+    stream: &[u64],
+    dxr_ops: Vec<crate::dxr::DxrOp>,
+    left: impl Fn() -> bool,
+) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
+    let mut dxr_iter = dxr_ops.into_iter();
     let mut skip = left();
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
@@ -803,6 +851,13 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                     at_or(w, 2 + step),
                     at(w, 2 + 2 * step, boxed),
                 );
+            }
+            DXR_OP => {
+                if let Some(dxr_op) = dxr_iter.next()
+                    && let Some(host) = super::host_list(list)
+                {
+                    host.push_dxr_op(dxr_op);
+                }
             }
             _ => {}
         }
