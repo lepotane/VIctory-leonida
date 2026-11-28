@@ -56,6 +56,13 @@ const RAW: [&str; 5] = [
     "an address from a phi",
 ];
 
+/// An address held in one of the user-SGPR slots a merged geometry
+/// shader's root signature reserves before its first parameter. The
+/// console points a 64-bit draw-parameter buffer at `s[8:9]`; the FSSM
+/// layout lists no root parameter there, so it is title memory by
+/// address, like the compute programs' raw addresses in [`RAW`].
+const GS_RESERVED_ADDRESS: &str = "an address in a merged-stage reserved user SGPR";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// Dwords `first..` of what the scalar load at `load` reads (see
@@ -880,9 +887,12 @@ impl<'a> Tracer<'a> {
 
     /// The address of an access that traces to no root parameter (`why`
     /// says how it failed): title memory at the address as it stands, in a
-    /// compute program.
+    /// compute program, or in a merged geometry shader's reserved user
+    /// SGPR slots.
     fn by_address(&self, why: &'static str) -> Result<Address, &'static str> {
-        if self.stage == HwStage::Cs && RAW.contains(&why) {
+        if self.stage == HwStage::Cs && RAW.contains(&why)
+            || self.stage == HwStage::Gs && why == GS_RESERVED_ADDRESS
+        {
             Ok(Address {
                 param: MEMORY,
                 offset: 0,
@@ -1063,12 +1073,29 @@ impl<'a> Tracer<'a> {
                 .any(|o| self.vterm(inst, o).is_some_and(|t| self.carried(t, high)))
     }
 
+    /// `reg` is in the block of user-SGPR slots the console reserves
+    /// before a merged geometry shader's first root parameter. The root
+    /// signature numbers those slots 0..8; hardware puts them at
+    /// `s[8:15]`, ahead of user data 8 and its parameter at `s16`.
+    fn reserved_merged_sgpr(&self, reg: Reg) -> bool {
+        let Reg::S(code) = reg else {
+            return false;
+        };
+        self.stage == HwStage::Gs
+            && code >= self.stage.user_sgpr(0)
+            && code < self.stage.user_sgpr(8)
+    }
+
     fn why_no_base(&self, dynamic: Option<Value>) -> &'static str {
         let Some(v) = dynamic else {
             return "a constant address";
         };
-        if self.inputs[v.0 as usize].is_some() {
-            return "an address in an SGPR that is no root parameter";
+        if let Some(reg) = self.inputs[v.0 as usize] {
+            return if self.param_of(reg).is_none() && self.reserved_merged_sgpr(reg) {
+                GS_RESERVED_ADDRESS
+            } else {
+                "an address in an SGPR that is no root parameter"
+            };
         }
         if self
             .leaves(v)
@@ -3055,6 +3082,48 @@ pub(crate) mod tests {
                 what: "a descriptor changed after loading"
             }
         );
+    }
+
+    #[test]
+    fn merged_gs_reserved_sgpr_address_is_title_memory() {
+        // An ES-GS merged shader reads a dword from the 64-bit draw
+        // parameters the console passes in s[8:9], the user-SGPR slots its
+        // root signature reserves before its first parameter. Those slots
+        // are not in the FSSM layout: the first table is user data 8,
+        // which the +8 merged-stage base puts at s16, not s8. Adding eight
+        // to the reserved slots would route the read to the wrong table.
+        let code = [
+            0xBE80_0308, // s_mov_b32 s0, s8
+            0x8701_FF09,
+            0x0000_00FF, // s_and_b32 s1, s9, 0xff
+            0xF400_0000,
+            0xFA00_00B8, // s_load_dword s2, s[0:1], 0xb8
+            0xBE91_0380, // s_mov_b32 s17, 0
+            0xF408_0208,
+            0x0000_0920, // s_load_dwordx4 s[8:11], s[16:17], 0x920
+            S_ENDPGM,
+        ];
+        let r = track_words(
+            &code,
+            &[param(Table, 8, 1), param(Constants, 11, 2)],
+            HwStage::Gs,
+        );
+        // The hidden pair is title memory by address; the table still
+        // resolves to its own parameter at s16.
+        assert_eq!(r.scalar.len(), 2);
+        // `MEMORY` keeps the address as the instruction's operands have it;
+        // lowering adds the instruction's 0xb8 itself.
+        assert_eq!(
+            r.scalar[0].1,
+            Address {
+                param: MEMORY,
+                offset: 0,
+                dynamic: None
+            }
+        );
+        assert_eq!(r.scalar[1].1.param, 0);
+        assert_eq!(r.scalar[1].1.offset, 0x920);
+        assert_eq!(r.params.iter().map(|&(_, p, _)| p).collect::<Vec<_>>(), [0]);
     }
 
     #[test]
