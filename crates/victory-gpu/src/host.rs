@@ -9009,7 +9009,10 @@ fn swap_buffers() -> u32 {
 }
 
 fn tearing_requested() -> bool {
-    std::env::var("VICTORY_ALLOW_TEARING").ok().as_deref() != Some("0")
+    // `VICTORY_TEARING=0` is the switch of the present path; the older
+    // `VICTORY_ALLOW_TEARING=0` set by the launcher's scripts stays honoured.
+    let off = |v: String| v.trim() == "0";
+    !std::env::var("VICTORY_TEARING").is_ok_and(off) && !std::env::var("VICTORY_ALLOW_TEARING").is_ok_and(off)
 }
 
 /// Checks whether the DXGI runtime and adapter support variable-refresh tearing.
@@ -9039,7 +9042,13 @@ struct Presenter {
     height: u32,
     format: DXGI_FORMAT,
     buffers: u32,
+    /// The swap chain lets a frame be shown at once ([`query_allow_tearing`]):
+    /// its flags, kept for ResizeBuffers, which may not change them.
     tearing: bool,
+    /// Presents ask for that; off for the rest of the run once one such present is refused.
+    presents_tearing: bool,
+    /// A refused present was logged.
+    present_refused: bool,
     copy: HostList,
     /// With presents sent ahead ([`late_free_present`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -9692,12 +9701,22 @@ impl Host {
                 },
             );
             let called = crate::streamline::present_called(&presenting);
-            let present_flags = if p.tearing {
+            let present_flags = if p.presents_tearing {
                 DXGI_PRESENT_ALLOW_TEARING
             } else {
                 DXGI_PRESENT(0)
             };
-            let _ = p.swap_chain.Present(0, present_flags);
+            let shown = p.swap_chain.Present(0, present_flags);
+            if shown.is_err() && p.presents_tearing {
+                // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
+                // were not shown. The rest of the run presents at the next refresh.
+                tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+                p.presents_tearing = false;
+                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            } else if shown.is_err() && !p.present_refused {
+                p.present_refused = true;
+                tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
+            }
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
@@ -9808,7 +9827,7 @@ impl Host {
                 format = format.0,
                 buffers,
                 tearing,
-                "presenting to a window"
+                "presenting to a window (VICTORY_TEARING=0: at the next refresh)"
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
@@ -9818,6 +9837,8 @@ impl Host {
                 format,
                 buffers,
                 tearing,
+                presents_tearing: tearing,
+                present_refused: false,
                 copy,
                 ahead: Vec::new(),
                 hwnd,
