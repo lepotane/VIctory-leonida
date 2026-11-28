@@ -350,12 +350,19 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
 /// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
+/// pipeline, silently. Without the switches the calls fail as they always
+/// did, with `out` null, and the first ones log the description's words and
+/// what its first word points at.
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
+///
+/// With `VICTORY_PIPELINE_PIECES=1` the pipeline is made from the pieces the
+/// description names (`pipeline::pieces`): a graphics pipeline for 0x1c8, and,
+/// only with `VICTORY_PIPELINE_PIECES_COMPUTE=1` too, a compute pipeline for
+/// 0x218. A description that is not understood answers exactly as it does
+/// with the switches unset: `out` stays null and the call fails. The compute
+/// path needs the second switch because its description layout is known less
+/// well than the graphics one.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
@@ -368,6 +375,35 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
+    }
+    #[cfg(windows)]
+    {
+        use std::sync::Mutex;
+        if crate::pipeline::pieces::asked()
+            && (SLOT != 0x218 || crate::pipeline::pieces::compute_asked())
+        {
+            let made = match SLOT {
+                0x218 => crate::pipeline::pieces::compute(desc, _iid, out),
+                _ => crate::pipeline::pieces::graphics(desc, _iid, out),
+            };
+            match made {
+                Ok(answer) => return answer,
+                Err(why) => {
+                    // A handful of reasons at most, each named by the field
+                    // that failed; a reason is logged once.
+                    static REFUSED: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+                    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+                    if !refused.contains(&why) {
+                        refused.push(why);
+                        tracing::warn!(
+                            slot = format_args!("{:#x}", SLOT),
+                            calls,
+                            "a pipeline is not made from its pieces: {why} (logged once for this reason)"
+                        );
+                    }
+                }
+            }
+        }
     }
     if calls <= 4 || calls.is_power_of_two() {
         // Sixteen 64-bit words at `at`, read through the kernel: neither
