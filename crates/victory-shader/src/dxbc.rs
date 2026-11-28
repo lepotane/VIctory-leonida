@@ -19,6 +19,11 @@ impl FourCC {
     pub const DXIL: FourCC = FourCC(*b"DXIL");
     /// Native code another compiler made, in place of `DXIL` (VIctory upstream 0b35b7f).
     pub const ACCC: FourCC = FourCC(*b"ACCC");
+    /// A program assembled from loose pieces, in a container of our making.
+    /// A title's own container never has one of these.
+    pub const PIECES: FourCC = FourCC(*b"VPCS");
+    /// The tag a pipeline built from loose pieces gives its program part.
+    pub const VPP1: FourCC = FourCC(*b"VPP1");
     pub const STAT: FourCC = FourCC(*b"STAT");
     pub const RTS0: FourCC = FourCC(*b"RTS0");
     pub const PSV0: FourCC = FourCC(*b"PSV0");
@@ -110,6 +115,17 @@ impl<'a> Container<'a> {
 
     pub fn part(&self, fourcc: FourCC) -> Option<&Part<'a>> {
         self.parts.iter().find(|p| p.fourcc == fourcc)
+    }
+
+    /// The part holding the container's native programs, in the order a
+    /// title's containers use, with a program assembled from pieces last.
+    /// The switch that builds such pipelines is off by default, so a switch
+    /// off container can only ever be one of the title's own.
+    pub fn native_part(&self) -> Option<&Part<'a>> {
+        self.part(FourCC::DXIL)
+            .or(self.part(FourCC::ACCC))
+            .or(self.part(FourCC::PIECES))
+            .or(self.part(FourCC::VPP1))
     }
 }
 

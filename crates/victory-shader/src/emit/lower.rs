@@ -20,6 +20,21 @@ use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usa
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
 
+/// Which source data register holds each channel of a store with `dmask`,
+/// counting the written channels from zero. `u8::MAX` means the channel is
+/// not written: the console clears it, so the host writes zero there.
+fn store_channels(dmask: u8) -> [u8; 4] {
+    let mut out = [u8::MAX; 4];
+    let mut n = 0u8;
+    for (k, slot) in out.iter_mut().enumerate() {
+        if dmask >> k & 1 != 0 {
+            *slot = n;
+            n += 1;
+        }
+    }
+    out
+}
+
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
@@ -2522,6 +2537,17 @@ impl<'a> Lower<'a> {
             .any(|i| self.exports.get(&(b, i)).is_some_and(|e| e.done))
     }
 
+    /// Whether a root parameter marks this program as assembled from loose
+    /// pieces. A title's own container never has one, so its lowering stays
+    /// exactly as it was.
+    fn made_from_pieces(&self) -> bool {
+        self.x.native.layout.iter().any(|p| {
+            matches!(p.root, RootType::Other(c) if c == crate::native::COMPUTE_PIECES
+                || c == crate::native::PIXEL_PIECES
+                || c == crate::native::VERTEX_BUFFERS)
+        })
+    }
+
     /// Values of the program's input registers.
     fn inputs(&mut self) -> Result<(), Stop> {
         let io_inputs: HashMap<Value, Input> = self.x.io.inputs.iter().copied().collect();
@@ -2549,6 +2575,14 @@ impl<'a> Lower<'a> {
                     None if n >= crate::ir::PARKED => Val::I32(self.s.m.i32(0)),
                     // No wave overlaps this one (see `ordered_section`).
                     None if self.pops_collision(v) => Val::I32(self.s.m.i32(0)),
+                    // VCC is undefined at wave launch. A read of it on entry
+                    // is one no correct program depends on; a program made
+                    // from pieces reads it as zero like the SGPRs above.
+                    None if self.made_from_pieces()
+                        && (n == crate::ir::VCC || n == crate::ir::VCC + 1) =>
+                    {
+                        Val::I32(self.s.m.i32(0))
+                    }
                     None => Val::Missing("a hardware SGPR input"),
                 },
                 Reg::Scc => Val::Missing("SCC on entry"),
@@ -2629,6 +2663,9 @@ impl<'a> Lower<'a> {
                 let k24 = self.s.m.i32(24);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Shl, w, k24));
             }
+            // The fixed-point position is made from the position's x and y;
+            // only a program made from pieces asks this of the lowering.
+            Input::FixedPosition if self.made_from_pieces() => return self.fixed_position(),
             _ => return Val::Missing("a pixel system input"),
         };
         let free = self
@@ -2674,6 +2711,32 @@ impl<'a> Lower<'a> {
             }
         };
         self.load_input(id, col)
+    }
+
+    /// The fixed-point position: the pixel's integer x in bits 0-15 and y in
+    /// bits 16-31, made from SV_Position's floats. Coordinates are never
+    /// negative, so the conversion to unsigned is the floor.
+    fn fixed_position(&mut self) -> Val {
+        let Some(id) = self.s.inputs.iter().position(|e| e.kind == 3) else {
+            return Val::Missing("a pixel system input the signature lacks");
+        };
+        let entry = self.s.entry;
+        let mut half = [None; 2];
+        for c in 0..2u8 {
+            let Val::I32(bits) = self.load_input(id, c) else {
+                return Val::Missing("a 16-bit input");
+            };
+            let f = self.s.m.cast(entry, Cast::Bitcast, bits, self.s.t.f32);
+            let n = self.s.m.cast(entry, Cast::FpToUi, f, self.s.t.i32);
+            let k = self.s.m.i32(0xFFFF);
+            half[usize::from(c)] = Some(self.s.m.bin(entry, Bin::And, n, k));
+        }
+        let (Some(x), Some(y)) = (half[0], half[1]) else {
+            return Val::Missing("a 16-bit input");
+        };
+        let k16 = self.s.m.i32(16);
+        let y = self.s.m.bin(entry, Bin::Shl, y, k16);
+        Val::I32(self.s.m.bin(entry, Bin::Or, x, y))
     }
 
     /// A component of a compute thread or group id, read in the entry block.
@@ -6137,6 +6200,15 @@ impl<'a> Lower<'a> {
                     (self.s.m.bin(c, Bin::And, old, nb), None)
                 }
             }
+            "s_pack_ll_b32_b16" => {
+                // The low halves of the two sources, first then second.
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let low = self.s.m.i32(0xFFFF);
+                let k16 = self.s.m.i32(16);
+                let a = self.s.m.bin(c, Bin::And, a, low);
+                let b = self.s.m.bin(c, Bin::Shl, b, k16);
+                (self.s.m.bin(c, Bin::Or, a, b), None)
+            }
             "s_bfm_b32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let k31 = self.s.m.i32(31);
@@ -8821,6 +8893,20 @@ impl<'a> Lower<'a> {
                         self.cross_lane(false)?;
                         self.lane_bit(c, lo, hi)
                     }
+                    // A mask of all lanes or none, set by a scalar test:
+                    // each lane's bit is that test, on a wave of any size.
+                    // Only for a program made from pieces.
+                    None if self.made_from_pieces() => {
+                        let lo = mask.ok_or(UNTRACKED)?;
+                        let hi = match v.src.get(2) {
+                            Some(&Operand::Scalar { code, .. }) if self.x.native.wave64 => {
+                                inst.read(Reg::S(code + 1)).ok_or(UNTRACKED)?
+                            }
+                            _ => lo,
+                        };
+                        let m = self.x.st.uniform_bits(lo, hi).ok_or(UNTRACKED)?;
+                        self.boolean(m, c)?
+                    }
                     None => return Err(UNTRACKED),
                 };
                 if v.abs != 0 || v.neg != 0 {
@@ -11116,11 +11202,16 @@ impl<'a> Lower<'a> {
             if name != "image_store" {
                 return Err("an image store to a mip level");
             }
-            // shortcut: stores are taken to write all four channels of a
-            // float format (the console converts by the view's format).
-            // One channel goes into a view the program also counts in.
+            // Shortcut: a store writes a float format (the console converts
+            // by the view's format). One channel goes into a view the
+            // program also counts in. A program assembled from pieces can
+            // write a mask of channels; the console clears the ones it
+            // leaves out, so they are written as zero.
             let counter = *dmask == 1 && self.is_counter(src);
-            if *dmask != 0xF && !counter {
+            if *dmask == 0 && !counter {
+                return Err("an image store of no channels");
+            }
+            if !counter && *dmask != 0xF && (self.is_counter(src) || !self.made_from_pieces()) {
                 return Err("an image store of some channels");
             }
             let iu = self.s.m.undef(self.s.t.i32);
@@ -11160,13 +11251,18 @@ impl<'a> Lower<'a> {
                 return Ok(());
             }
             let mut vals = Vec::new();
-            for k in 0..4u8 {
+            let channels = store_channels(*dmask);
+            for &ch in &channels {
+                if ch == u8::MAX {
+                    vals.push(self.s.m.f32(0));
+                    continue;
+                }
                 // d16: two f16 channels per VGPR, low half first.
-                let r = if *d16 { k / 2 } else { k };
+                let r = if *d16 { ch / 2 } else { ch };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
                 vals.push(if *d16 {
                     let mut x = self.i32_of(v)?;
-                    if k % 2 == 1 {
+                    if ch % 2 == 1 {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
@@ -12148,15 +12244,19 @@ impl<'a> Lower<'a> {
             }
             let mut args = Vec::new();
             let (op, name) = if typed {
-                // shortcut: typed stores are taken to write all four channels
-                // of a float format.
-                if count != 4 || *offen || *offset != 0 {
+                // Shortcut: typed stores write a float format. The console
+                // clears the channels past the instruction's last one; the
+                // view drops those it has no room for.
+                if *offen || *offset != 0 || (count != 4 && !self.made_from_pieces()) {
                     return Err("a typed buffer store of some channels or at an offset");
                 }
                 args.push(self.handle(site, src, false, (10 | u, 0x409))?);
                 args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                 for x in vals {
                     args.push(self.as_float(x));
+                }
+                for _ in count..4 {
+                    args.push(self.s.m.f32(0));
                 }
                 (69, "bufferStore.f32")
             } else {
@@ -12982,7 +13082,7 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower};
+    use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower, store_channels};
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -13714,5 +13814,71 @@ mod tests {
             v.validate(&mut copy).expect("DXIL validation failed");
             assert_eq!(copy[4..20], ours[..], "container hash mismatch");
         }
+    }
+
+    /// The root parameter that marks a program assembled from pieces.
+    fn pieces_mark() -> RootParam {
+        RootParam {
+            root: RootType::Other(crate::native::COMPUTE_PIECES),
+            table_offset_dwords: 0,
+            sgprs: 0,
+            base_register: 0,
+            user_data: 0,
+            slot: u8::MAX,
+        }
+    }
+
+    #[test]
+    fn store_channels_count_only_the_written_ones() {
+        // dmask 0x9: the first source's channel and the fourth written as
+        // zero; d16 packs only the written channels, low half first.
+        assert_eq!(store_channels(0x9), [0, u8::MAX, u8::MAX, 1]);
+        assert_eq!(store_channels(0x1), [0, u8::MAX, u8::MAX, u8::MAX]);
+        assert_eq!(store_channels(0x7), [0, 1, 2, u8::MAX]);
+        assert_eq!(store_channels(0xf), [0, 1, 2, 3]);
+        assert_eq!(store_channels(0), [u8::MAX; 4]);
+    }
+
+    #[test]
+    fn vcc_read_on_entry_is_zero_only_for_a_pieces_program() {
+        // A read of VCC before anything wrote it, used by a store so the
+        // value has an effect. Undefined at wave launch, it reads as zero
+        // only for a program made from pieces.
+        let words = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+            125 << 25,    // s_load_dwordx4 s[8:11], s[4:5], 0
+            0x7E00_026A,  // v_mov_b32 v0, vcc_lo
+            0x38 << 26 | 0x1C << 18,
+            0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+            S_ENDPGM,
+        ];
+        let table = RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 5,
+            base_register: 0,
+            user_data: 4,
+            slot: 1,
+        };
+        let used = vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }];
+        let title = match lower_wave(&words, vec![table], used.clone(), false) {
+            Ok(_) => panic!("a title's program must not read VCC on entry"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(title, crate::ShaderError::Unsupported { what: "a hardware SGPR input", .. }),
+            "{title:?}"
+        );
+        lower_wave(&words, vec![table, pieces_mark()], used, false).expect("a zero VCC lowers");
     }
 }

@@ -500,8 +500,7 @@ pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
-        .part(FourCC::DXIL)
-        .or(c.part(FourCC::ACCC))
+        .native_part()
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
     let mut native = crate::native_programs(dxil.data)?
         .into_iter()
@@ -522,7 +521,18 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+    let mut res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok());
+    // A program assembled from pieces can keep an unused sampler heap where
+    // the base was guessed: the code says where it really is. Only tried
+    // when tracing failed, so a program that already traces is untouched.
+    if res.is_err()
+        && crate::native::pieces::asked()
+        && crate::native::pieces::place_heap(&mut native, &p)
+        && let Ok(moved) = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())
+    {
+        res = Ok(moved);
+    }
+    let res = res?;
     let io = io::raise(&p, &native)?;
     let st = st?;
     emit(&c, &native, &p, &st, &io, &res)
@@ -2811,7 +2821,7 @@ mod tests {
         let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
         let io = crate::io::raise(&p, &native).unwrap();
         let st = crate::structure::structure(&p).unwrap();
-        let l = super::lower::lower(&super::lower::Parts {
+        super::lower::lower(&super::lower::Parts {
             native: &native,
             p: &p,
             st: &st,
@@ -2822,8 +2832,7 @@ mod tests {
             prims: Vec::new(),
             mesh_stride: 0,
         })
-        .unwrap();
-        l
+        .unwrap()
     }
 
     #[test]

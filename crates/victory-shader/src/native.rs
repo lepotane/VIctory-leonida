@@ -71,6 +71,8 @@
 use crate::ShaderError::{self, Malformed};
 use crate::dxbc::{u32_at, u64_at};
 
+pub mod pieces;
+
 const XDAT_OFFSET: usize = 0x18;
 const MAX_XDAT_ENTRIES: usize = 64;
 const KIND_NATIVE: u32 = 0x0d;
@@ -228,6 +230,33 @@ pub struct PsInput {
     pub row2: u8,
 }
 
+impl PsInput {
+    /// Rows past the parameter rows name a constant input instead of a
+    /// vertex parameter. The row alone says which of the four values it is.
+    pub const CONSTANT_ROWS: u8 = 252;
+
+    /// The row of the constant DEFAULT_VAL `value` names.
+    pub fn constant_row(value: u8) -> u8 {
+        Self::CONSTANT_ROWS + (value & 3)
+    }
+
+    /// DEFAULT_VAL of the input at `row`, if it is one of the constants.
+    pub fn default_value(row: u8) -> Option<u8> {
+        row.checked_sub(Self::CONSTANT_ROWS)
+    }
+
+    /// Channel `ch` of the constant DEFAULT_VAL `value` names.
+    pub fn default_channel(value: u8, ch: u8) -> f32 {
+        let one = match value & 3 {
+            0 => false,
+            1 => ch == 3,
+            2 => ch < 3,
+            _ => true,
+        };
+        if one { 1.0 } else { 0.0 }
+    }
+}
+
 /// A vertex attribute the fetch shader loads: channel k into VGPR `vgpr + k`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VsInput {
@@ -235,6 +264,27 @@ pub struct VsInput {
     pub row: u8,
     pub mask: u8,
     pub vgpr: u8,
+}
+
+/// `RootType::Other` code of the table of vertex buffer descriptors a vertex
+/// program assembled from loose pieces gets in s0 and s1.
+pub const VERTEX_BUFFERS: u32 = 0x200;
+/// Marker of a pixel program assembled from loose pieces, which owns no user
+/// SGPR for the entry.
+pub const PIXEL_PIECES: u32 = 0x201;
+/// Marker of a compute program assembled from loose pieces.
+pub const COMPUTE_PIECES: u32 = 0x202;
+
+/// An element of the input layout of a vertex program that fetches its own
+/// attributes: `bytes` bytes per vertex of buffer `slot`, from `offset`, in
+/// DXGI `format`; its channels are row `row` of the input signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VsFetch {
+    pub row: u8,
+    pub slot: u32,
+    pub offset: u32,
+    pub bytes: u32,
+    pub format: u32,
 }
 
 /// What `exp param<param>` of a vertex shader writes.
@@ -269,6 +319,9 @@ pub enum StageIo {
     Vs {
         inputs: Vec<VsInput>,
         outputs: Vec<VsOutput>,
+        /// The input layout of a program that fetches its own attributes;
+        /// empty where a fetch shader does it.
+        fetch: Vec<VsFetch>,
     },
     Ps {
         inputs: Vec<PsInput>,
@@ -427,6 +480,9 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     if part.starts_with(b"FSPX") {
         return Ok(vec![fspx_program(part)?]);
     }
+    if pieces::asked() && part.starts_with(pieces::MAGIC) {
+        return Ok(vec![pieces::program(part)?]);
+    }
     if part.get(XDAT_OFFSET..XDAT_OFFSET + 4) != Some(b"XDAT") {
         return Ok(Vec::new());
     }
@@ -467,8 +523,9 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
 ///         register, u32 view dimension (1 buffer, 4 2D, 0 root view),
 ///         u8 descriptor dwords, u8 user-data dword, u8 root slot, u8 0,
 ///         u32 -1, u32 0
-///   0x42  a view declaration: u32 0, u8 1, u8 class (0 SRV, 1 UAV),
-///         u8 resource kind (DXIL's), u8 0, u32 register
+///   0x42  a view declaration: u32 0, u8 1 (2 for a view from the heap), u8
+///         class (0 SRV, 1 UAV, 3 sampler), u8 resource kind (DXIL's),
+///         u8 0, u32 register
 ///   0x43  the shader hash (16 B); the last record
 /// ```
 pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
@@ -501,17 +558,84 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     let granules = (u32_at(packet, PACKET_RSRC1)? & 0x3F) + 1;
     let vgprs = (granules * if wave64 { 4 } else { 8 }).min(256) as u16;
     let threads = |i: usize| u16_at(packet, PACKET_THREADS + 2 * i).map(u32::from);
+    // A title's own container is read exactly as before: no root constants,
+    // no strides, no heap bases placed by us.
+    let Records { layout, used, .. } = records(
+        meta.get(FSPX_RECORDS..).unwrap_or(&[]),
+        RecordRules {
+            constants: false,
+            strides: false,
+        },
+    )?;
+    Ok(NativeProgram {
+        stage: HwStage::Cs,
+        wave64,
+        vgprs,
+        layout,
+        used,
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: u32_at(packet, PACKET_RSRC2)?,
+            threads: [threads(0)?, threads(1)?, threads(2)?],
+        }),
+        code: code.to_vec(),
+    })
+}
+
+/// What the 32-byte metadata records say, alike in a title's native entry
+/// and in the metadata pieces of a program assembled from loose pieces.
+pub(crate) struct Records {
+    /// One entry per root parameter that arrives in user SGPRs.
+    pub(crate) layout: Vec<RootParam>,
+    /// One entry per 0x41 record, in the records' order.
+    pub(crate) used: Vec<UsedResource>,
+    /// A sampler declared by 0x42 that no table record backs.
+    pub(crate) heap_sampler: bool,
+    /// A view from the resource heap (0x42 byte 8 of 2) that no table record
+    /// backs; no 0x41 record places its base either.
+    pub(crate) heap_view: bool,
+}
+
+/// What [`records`] takes beyond what a title's own container ever held.
+#[derive(Clone, Copy)]
+pub(crate) struct RecordRules {
+    /// Take root constants (root type 0), sized by [`size_constants`].
+    pub(crate) constants: bool,
+    /// Take each record's stride from bytes 16..20.
+    pub(crate) strides: bool,
+}
+
+/// Reads metadata records up to the 0x43 that ends them. A short trailing
+/// record is ignored, as it always was.
+pub(crate) fn records(data: &[u8], rules: RecordRules) -> Result<Records, ShaderError> {
     let mut layout: Vec<RootParam> = Vec::new();
     let mut used = Vec::new();
-    for e in meta
-        .get(FSPX_RECORDS..)
-        .unwrap_or(&[])
-        .as_chunks::<FSPX_RECORD>()
-        .0
-    {
+    let mut heap_sampler = false;
+    let mut heap_view = false;
+    for e in data.as_chunks::<FSPX_RECORD>().0 {
         match e[0] {
             0x41 => {}
-            0x42 => continue,
+            0x42 => {
+                heap_sampler |= e[9] == 3
+                    && !used.iter().any(|u: &UsedResource| {
+                        u.kind == ResourceType::Sampler
+                            && u.root == RootType::Table
+                            && u.lower_bound == le32(e, 12)
+                    });
+                let class = match e[9] {
+                    0 => Some(ResourceType::Srv),
+                    1 => Some(ResourceType::Uav),
+                    2 => Some(ResourceType::Cbv),
+                    _ => None,
+                };
+                heap_view |= e[8] == 2
+                    && e[9] != 3
+                    && !used.iter().any(|u: &UsedResource| {
+                        Some(u.kind) == class
+                            && u.root == RootType::Table
+                            && u.lower_bound == le32(e, 12)
+                    });
+                continue;
+            }
             0x43 => break,
             _ => return Err(Malformed("unknown FSPX metadata record")),
         }
@@ -527,7 +651,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             root,
             table_offset_dwords: le32(e, 8),
             lower_bound: le32(e, 12),
-            stride: 0,
+            stride: if rules.strides { le32(e, 16) } else { 0 },
             dwords: e[20],
             user_data: e[21],
             slot: e[22],
@@ -537,6 +661,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             RootType::Descriptor => 2,
             // The code holds its words; no user data.
             RootType::ImmediateSampler => 0,
+            RootType::Constants if rules.constants => 1,
             _ => return Err(Malformed("an FSPX resource of an unknown root type")),
         };
         if sgprs > 0 && !layout.iter().any(|p| p.slot == u.slot) {
@@ -551,18 +676,36 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         }
         used.push(u);
     }
-    Ok(NativeProgram {
-        stage: HwStage::Cs,
-        wave64,
-        vgprs,
+    Ok(Records {
         layout,
         used,
-        io: StageIo::Cs(ComputeIo {
-            rsrc2: u32_at(packet, PACKET_RSRC2)?,
-            threads: [threads(0)?, threads(1)?, threads(2)?],
-        }),
-        code: code.to_vec(),
+        heap_sampler,
+        heap_view,
     })
+}
+
+/// Gives each root constants parameter its user SGPRs, from its first dword
+/// to the next parameter's first dword (or the end of the user SGPRs).
+pub(crate) fn size_constants(
+    layout: &mut [RootParam],
+    user_sgprs: u32,
+) -> Result<(), ShaderError> {
+    for i in 0..layout.len() {
+        let first = u32::from(layout[i].user_data);
+        if layout[i].root == RootType::Constants {
+            let end = layout
+                .iter()
+                .map(|p| u32::from(p.user_data))
+                .filter(|&d| d > first)
+                .min()
+                .unwrap_or(user_sgprs);
+            layout[i].sgprs = end.saturating_sub(first);
+        }
+        if layout[i].sgprs == 0 || first + layout[i].sgprs > user_sgprs {
+            return Err(Malformed("a root parameter outside the user SGPRs"));
+        }
+    }
+    Ok(())
 }
 
 fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {
@@ -827,7 +970,11 @@ fn vs_io(data: &[u8]) -> Result<StageIo, ShaderError> {
         })
         .collect();
     let outputs = vs_outputs(data)?;
-    Ok(StageIo::Vs { inputs, outputs })
+    Ok(StageIo::Vs {
+        inputs,
+        outputs,
+        fetch: Vec::new(),
+    })
 }
 
 fn ms_io(data: &[u8], lds_bytes: u32) -> Result<StageIo, ShaderError> {
@@ -967,6 +1114,7 @@ mod tests {
                     io: StageIo::Vs {
                         inputs: vec![],
                         outputs: vec![],
+                        fetch: vec![],
                     },
                     code: VS_CODE.to_vec()
                 },
