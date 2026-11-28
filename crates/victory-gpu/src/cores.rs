@@ -7,10 +7,12 @@ struct CpuSetInfo {
     id: u32,
     logical_index: u8,
     efficiency: u8,
+    /// The physical core the logical processor is one SMT sibling of.
+    core_index: u8,
 }
 
-/// The system's processor sets of group 0: each one's id, logical index and
-/// efficiency class (higher is faster).
+/// The system's processor sets of group 0: each one's id, logical index,
+/// efficiency class (higher is faster) and physical core index.
 fn cpu_sets_full() -> Vec<CpuSetInfo> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -35,6 +37,7 @@ fn cpu_sets_full() -> Vec<CpuSetInfo> {
                 id: set.Id,
                 logical_index: set.LogicalProcessorIndex,
                 efficiency: set.EfficiencyClass,
+                core_index: set.CoreIndex,
             });
         }
         at += info.Size as usize;
@@ -116,6 +119,73 @@ fn split_cores(sets: &[CpuSetInfo], l3: &[(u32, u64)]) -> (Vec<u32>, Vec<u32>) {
     (Vec::new(), Vec::new())
 }
 
+/// Whether [`split_cores`] found the halves of a dual-CCD 3D V-Cache
+/// processor: one efficiency class throughout, one L3 cache larger than the
+/// other's, and at least sixteen logical processors under it (and no fewer
+/// than the rest).
+fn vcache_split(sets: &[CpuSetInfo], l3: &[(u32, u64)]) -> bool {
+    let (fast, bg) = split_cores(sets, l3);
+    let most = l3.iter().map(|c| c.0).max().unwrap_or(0);
+    let least = l3.iter().map(|c| c.0).min().unwrap_or(0);
+    let one_class = sets.first().is_none_or(|first| sets.iter().all(|s| s.efficiency == first.efficiency));
+    most > least && one_class && fast.len() >= 16 && fast.len() >= bg.len()
+}
+
+/// One physical core's primary CPU set id out of `group`, and `group` without
+/// either SMT sibling of that core. `None` where no whole core can be spared.
+fn carve_core(sets: &[CpuSetInfo], group: &[u32]) -> Option<(u32, Vec<u32>)> {
+    let primary = group
+        .iter()
+        .filter_map(|id| sets.iter().find(|s| s.id == *id))
+        .min_by_key(|s| s.logical_index)?;
+    let core = primary.core_index;
+    let siblings = sets.iter().filter(|s| s.core_index == core && group.contains(&s.id)).count();
+    let others: Vec<u32> = group
+        .iter()
+        .copied()
+        .filter(|id| sets.iter().find(|s| s.id == *id).is_none_or(|s| s.core_index != core))
+        .collect();
+    (siblings >= 1 && !others.is_empty() && others.len() + siblings == group.len()).then_some((primary.id, others))
+}
+
+/// Where the submitting thread runs on a dual-CCD V-Cache processor
+/// (`VICTORY_SUBMIT_CORE`: `1` (the default) = its own physical core on the
+/// V-Cache half, `0` = share the ordinary fast-core selection, `ccd1` =
+/// its own physical core on the other half).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SubmitCore {
+    Off,
+    VcacheCore,
+    OtherCore,
+}
+
+fn submit_core_from(value: Option<&str>) -> SubmitCore {
+    match value.map(str::trim) {
+        Some("0") => SubmitCore::Off,
+        Some("ccd1") | Some("other") => SubmitCore::OtherCore,
+        _ => SubmitCore::VcacheCore,
+    }
+}
+
+fn submit_core_mode() -> SubmitCore {
+    static MODE: std::sync::OnceLock<SubmitCore> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| submit_core_from(std::env::var("VICTORY_SUBMIT_CORE").ok().as_deref()))
+}
+
+/// The submitting thread's priority: above normal, as before, unless
+/// `VICTORY_SUBMIT_PRIORITY` asks for -2..2.
+fn priority_from(value: Option<&str>) -> i32 {
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL;
+    value
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .map_or(THREAD_PRIORITY_ABOVE_NORMAL, |p| p.clamp(-2, 2))
+}
+
+fn submit_priority() -> i32 {
+    static PRIORITY: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *PRIORITY.get_or_init(|| priority_from(std::env::var("VICTORY_SUBMIT_PRIORITY").ok().as_deref()))
+}
+
 /// `VICTORY_FAST_CORES`: 0: no thread asks; 1: the threads a frame waits for
 /// one by one; 2 (the default): the threads they share their work with too;
 /// 3: those that work beside the rest as well (lists translated, descriptors
@@ -189,14 +259,56 @@ impl Priority {
     }
 }
 
-fn core_groups() -> &'static (Vec<u32>, Vec<u32>, usize) {
-    static GROUPS: std::sync::OnceLock<(Vec<u32>, Vec<u32>, usize)> = std::sync::OnceLock::new();
+/// The fast group, the background group, the number of sets, and the one CPU
+/// set reserved for the submitting thread when a physical core was carved out.
+/// Only per-thread selections are made here: no process-wide default is set,
+/// so carving a core cannot fight an affinity already given to this process.
+fn core_groups() -> &'static (Vec<u32>, Vec<u32>, usize, Option<u32>) {
+    static GROUPS: std::sync::OnceLock<(Vec<u32>, Vec<u32>, usize, Option<u32>)> = std::sync::OnceLock::new();
     GROUPS.get_or_init(|| {
         let sets = cpu_sets_full();
         let l3 = l3_caches();
-        let (fast, bg) = split_cores(&sets, &l3);
-        (fast, bg, sets.len())
+        let (mut fast, bg) = split_cores(&sets, &l3);
+        let of = sets.len();
+        let dedicated = if vcache_split(&sets, &l3) {
+            match submit_core_mode() {
+                SubmitCore::Off => None,
+                SubmitCore::VcacheCore => {
+                    let carved = carve_core(&sets, &fast);
+                    if let Some((id, rest)) = carved {
+                        fast = rest;
+                        Some(id)
+                    } else {
+                        None
+                    }
+                }
+                SubmitCore::OtherCore => carve_core(&sets, &bg).map(|(id, _)| id),
+            }
+        } else {
+            None
+        };
+        (fast, bg, of, dedicated)
     })
+}
+
+/// The submitting thread: the ordinary fast-core choice, then its own
+/// physical core when one was carved out ([`core_groups`]), at
+/// `VICTORY_SUBMIT_PRIORITY` or above normal.
+pub(crate) fn keep_submit_core(what: &str) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets};
+    keep_on_fast_cores(what);
+    // SAFETY: our own thread's priority.
+    unsafe { SetThreadPriority(GetCurrentThread(), submit_priority()) };
+    let Some(id) = core_groups().3 else {
+        return;
+    };
+    let ids = [id];
+    // SAFETY: our own thread and a set id from the system's own list.
+    if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), 1) } != 0 {
+        tracing::info!(what, set = id, priority = submit_priority(), "submitting thread on its own physical core (VICTORY_SUBMIT_CORE)");
+    } else {
+        tracing::warn!(what, error = %std::io::Error::last_os_error(), "could not pin the submitting thread to its own core");
+    }
 }
 
 fn ask(what: &str, from: u32, background: bool) {
@@ -204,7 +316,7 @@ fn ask(what: &str, from: u32, background: bool) {
     if stage() < from {
         return;
     }
-    let (fast, bg, of) = core_groups();
+    let (fast, bg, of, _) = core_groups();
     let target = if background { bg } else { fast };
     // Symmetric topology (or nothing known): nothing to ask for.
     if target.is_empty() {
@@ -226,14 +338,14 @@ mod tests {
     #[test]
     fn asymmetric_l3_and_efficiency_split_cores() {
         let hybrid = [
-            CpuSetInfo { id: 256, logical_index: 0, efficiency: 1 },
-            CpuSetInfo { id: 257, logical_index: 1, efficiency: 1 },
-            CpuSetInfo { id: 258, logical_index: 2, efficiency: 0 },
+            CpuSetInfo { id: 256, logical_index: 0, efficiency: 1, core_index: 0 },
+            CpuSetInfo { id: 257, logical_index: 1, efficiency: 1, core_index: 0 },
+            CpuSetInfo { id: 258, logical_index: 2, efficiency: 0, core_index: 1 },
         ];
         assert_eq!(split_cores(&hybrid, &[]), (vec![256, 257], vec![258]));
 
         let x3d: Vec<CpuSetInfo> = (0..32u8)
-            .map(|i| CpuSetInfo { id: 256 + u32::from(i), logical_index: i, efficiency: 0 })
+            .map(|i| CpuSetInfo { id: 256 + u32::from(i), logical_index: i, efficiency: 0, core_index: i / 2 })
             .collect();
         let l3 = [(96 << 20, 0x0000_FFFF), (32 << 20, 0xFFFF_0000)];
         let (fast, bg) = split_cores(&x3d, &l3);
@@ -241,7 +353,7 @@ mod tests {
         assert_eq!(bg, (272..288).collect::<Vec<_>>());
 
         let symmetric: Vec<CpuSetInfo> = (0..16u8)
-            .map(|i| CpuSetInfo { id: 256 + u32::from(i), logical_index: i, efficiency: 0 })
+            .map(|i| CpuSetInfo { id: 256 + u32::from(i), logical_index: i, efficiency: 0, core_index: i / 2 })
             .collect();
         assert_eq!(split_cores(&symmetric, &[(32 << 20, 0xFFFF)]), (Vec::new(), Vec::new()));
         assert!(!cpu_sets_full().is_empty());
@@ -251,5 +363,47 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn a_dedicated_core_takes_both_smt_siblings_out_of_the_group() {
+        let sets: Vec<CpuSetInfo> = (0..32u8)
+            .map(|i| CpuSetInfo { id: 256 + u32::from(i), logical_index: i, efficiency: 0, core_index: i / 2 })
+            .collect();
+        let group: Vec<u32> = sets[..16].iter().map(|s| s.id).collect();
+        let (primary, rest) = carve_core(&sets, &group).unwrap();
+        assert_eq!(primary, 256);
+        assert_eq!(rest.len(), 14);
+        assert!(!rest.contains(&256) && !rest.contains(&257));
+        assert!(rest.contains(&258));
+        assert_eq!(carve_core(&sets, &[256]), None);
+        assert_eq!(carve_core(&sets, &[]), None);
+
+        // Carving happens only for the dual-CCD V-Cache shape, not for hybrid
+        // cores, a symmetric processor, or a smaller half.
+        let l3 = [(96 << 20, 0x0000_FFFF), (32 << 20, 0xFFFF_0000)];
+        assert!(vcache_split(&sets, &l3));
+        let mut hybrid = sets.clone();
+        hybrid[31].efficiency = 1;
+        assert!(!vcache_split(&hybrid, &l3));
+        assert!(!vcache_split(&sets, &[(32 << 20, 0xFFFF_FFFF)]));
+        assert!(!vcache_split(&sets[..24], &[(96 << 20, 0x0FFF), (32 << 20, 0xFFF000)]));
+    }
+
+    #[test]
+    fn submit_switches_keep_their_defaults_and_limits() {
+        use windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL;
+        assert_eq!(submit_core_from(None), SubmitCore::VcacheCore);
+        assert_eq!(submit_core_from(Some("1")), SubmitCore::VcacheCore);
+        assert_eq!(submit_core_from(Some(" ccd0 ")), SubmitCore::VcacheCore);
+        assert_eq!(submit_core_from(Some(" 0 ")), SubmitCore::Off);
+        assert_eq!(submit_core_from(Some("ccd1")), SubmitCore::OtherCore);
+        assert_eq!(submit_core_from(Some("other")), SubmitCore::OtherCore);
+        assert_eq!(priority_from(None), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(priority_from(Some(" 2 ")), 2);
+        assert_eq!(priority_from(Some("-9")), -2);
+        assert_eq!(priority_from(Some("9")), 2);
+        assert_eq!(priority_from(Some("not a number")), THREAD_PRIORITY_ABOVE_NORMAL);
+        std::thread::spawn(|| keep_submit_core("test-submit")).join().unwrap();
     }
 }
