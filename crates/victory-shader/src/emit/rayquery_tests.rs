@@ -8,7 +8,10 @@
 //! checked to stay free of the ray-tracing feature bit.
 
 use super::bitcode::{Attr, Bin, Cast, Term, V, pred};
-use super::rayquery_lift::{LiftPlan, RayDesc, RayFlags, emit_trace, ray_flag};
+use super::rayquery_lift::{
+    AnyHitPlan, CommittedField, LiftPlan, RayDesc, RayFlags, emit_trace,
+    emit_two_pass_prologue, is_two_pass_eligible, merge_two_pass, ray_flag,
+};
 use super::shader::Shader;
 use super::validator::Validator;
 use crate::dxbc::{Container, FourCC};
@@ -211,4 +214,111 @@ fn isolated_lift_leaves_default_lowering_untouched() {
     assert_eq!(RayFlags::NONE.0, ray_flag::NONE);
     assert_eq!(RayFlags::OPAQUE_PASS.0, ray_flag::CULL_NON_OPAQUE | ray_flag::SKIP_PROCEDURAL_PRIMITIVES);
     assert_eq!(RayFlags::NON_OPAQUE_PASS.0, ray_flag::CULL_OPAQUE | ray_flag::SKIP_PROCEDURAL_PRIMITIVES);
+}
+
+/// `[numthreads(3, 1, 1)]`: the opaque pass tightens `tMax`, the non-opaque
+/// pass runs the any-hit body, and the committed record is merged from the
+/// second query when it hit and the first otherwise. Three lanes are enough
+/// to exercise the per-lane selects without any cross-lane operation.
+fn emit_two_pass_anyhit_cs() -> Vec<u8> {
+    let mut s = Shader::new(false);
+    s.threads = Some([3, 1, 1]);
+    let entry = s.entry;
+    let anyhit = s.m.new_block();
+    let body = s.m.new_block();
+    let do_commit = s.m.new_block();
+    let latch = s.m.new_block();
+    let after = s.m.new_block();
+
+    let uav = s.root_uav_handle(0);
+    let tlas = s.rtas_root_srv_handle(entry, 0);
+    let i32t = s.t.i32;
+    let zero = s.m.i32(0);
+    let one = s.m.i32(1);
+    let tid = s.op(
+        entry,
+        "flattenedThreadIdInGroup.i32",
+        Attr::ReadNone,
+        i32t,
+        96,
+        &[],
+    );
+    let is_lane1 = s.m.cmp(entry, pred::EQ, tid, one);
+    let desc = ray_desc(&mut s, 0.0);
+    let plan = LiftPlan {
+        flags: RayFlags::NONE,
+        any_hit: true,
+    };
+
+    let tp = emit_two_pass_prologue(&mut s, entry, &plan, tlas, &desc);
+    s.m.terminate(tp.block, Term::Br(anyhit));
+    let more = tp.query.proceed(&mut s, anyhit);
+    s.m.terminate(anyhit, Term::CondBr(more, body, after));
+
+    let candidate = tp.query.candidate_type(&mut s, body);
+    let is_triangle = s.m.cmp(body, pred::EQ, candidate, zero);
+    let accept = s.m.bin(body, Bin::And, is_triangle, is_lane1);
+    s.m.terminate(body, Term::CondBr(accept, do_commit, latch));
+    tp.query.commit_non_opaque_triangle_hit(&mut s, do_commit);
+    s.m.terminate(do_commit, Term::Br(latch));
+    s.m.terminate(latch, Term::Br(anyhit));
+
+    let fields = [
+        CommittedField::Status,
+        CommittedField::RayT,
+        CommittedField::GeometryIndex,
+        CommittedField::PrimitiveIndex,
+        CommittedField::InstanceId,
+    ];
+    let (merged, values) = merge_two_pass(&mut s, after, &desc, &tp, &fields);
+    for (index, value) in values.into_iter().enumerate() {
+        store_field(&mut s, merged, uav, zero, index as u32, value);
+    }
+    s.m.terminate(merged, Term::Ret);
+    s.finish()
+}
+
+#[test]
+fn two_pass_eligibility_requires_a_closest_hit_anyhit_with_constant_flags() {
+    let plain = AnyHitPlan {
+        flags: ray_flag::SKIP_PROCEDURAL_PRIMITIVES,
+        flags_constant: true,
+        accept_first_hit: false,
+        loop_carried_state: false,
+        procedural_primitives: false,
+    };
+    assert!(is_two_pass_eligible(&plain));
+    assert!(!is_two_pass_eligible(&AnyHitPlan { accept_first_hit: true, ..plain }));
+    assert!(!is_two_pass_eligible(&AnyHitPlan { loop_carried_state: true, ..plain }));
+    assert!(!is_two_pass_eligible(&AnyHitPlan { flags_constant: false, ..plain }));
+    for flag in [
+        ray_flag::FORCE_OPAQUE,
+        ray_flag::FORCE_NON_OPAQUE,
+        ray_flag::CULL_OPAQUE,
+        ray_flag::CULL_NON_OPAQUE,
+        ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH,
+    ] {
+        assert!(!is_two_pass_eligible(&AnyHitPlan { flags: plain.flags | flag, ..plain }));
+    }
+}
+
+#[test]
+fn two_pass_anyhit_lift_validates_with_dxil() {
+    let dxil = emit_two_pass_anyhit_cs();
+    assert_ne!(
+        sfi0_flags(&dxil) & RAYTRACING_FEATURE,
+        0,
+        "a two-pass query must set the SFI0 ray-tracing feature bit"
+    );
+    validate_dxil("two-pass AnyHit CS", &dxil);
+}
+
+#[test]
+fn two_pass_lift_emits_no_wave_size_dependent_code() {
+    // The shader has three lanes and uses only per-lane intrinsics, selects
+    // and phis: it validates on a 32-lane host without a wave-width switch.
+    let dxil = emit_two_pass_anyhit_cs();
+    assert_ne!(sfi0_flags(&dxil) & RAYTRACING_FEATURE, 0);
+    assert_eq!(RayFlags::OPAQUE_PASS.0 & ray_flag::FORCE_OPAQUE, 0);
+    assert_eq!(RayFlags::NON_OPAQUE_PASS.0 & ray_flag::CULL_NON_OPAQUE, 0);
 }

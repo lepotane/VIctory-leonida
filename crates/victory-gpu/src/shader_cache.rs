@@ -80,6 +80,11 @@ fn build() -> [u8; 32] {
             "VICTORY_THREAD_TICKET",
             "VICTORY_WATER_TILE_SLOTS",
             "VICTORY_BVH_MISS",
+            // Which inline-query form a trace program takes. Both the mode
+            // and the A/B switch change the emitted DXIL, so an entry made
+            // with one form must not be served to a run with the other.
+            "VICTORY_DXR",
+            "VICTORY_DXR_NO_DUP_OPAQUE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

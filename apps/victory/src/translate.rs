@@ -362,6 +362,13 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    let [dxr_trace, dxr_lifted, dxr_two_pass, dxr_fallback] = emit::dxr_counters();
+    if dxr_trace != 0 || dxr_fallback != 0 {
+        println!(
+            "DXR-STATE    {dxr_trace} trace programs, {dxr_lifted} lifted, \
+             {dxr_two_pass} with the opaque pre-shrink, {dxr_fallback} kept on software"
+        );
+    }
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
