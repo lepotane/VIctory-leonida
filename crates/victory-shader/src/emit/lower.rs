@@ -4728,6 +4728,31 @@ impl<'a> Lower<'a> {
             mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
         };
         if !fits(mesh) {
+            // `VICTORY_MESH_LOG=1`: one line per rejected payload, with the
+            // declared elements, so an over-cap shape can be measured rather
+            // than guessed from a raw DXBC dump.
+            if std::env::var_os("VICTORY_MESH_LOG").is_some() {
+                let sv: u64 = outputs.iter().map(|e| u64::from(e.cols)).sum();
+                let sp: u64 = prims.iter().map(|e| u64::from(e.cols)).sum();
+                let raw = mesh_output_bytes(outputs, prims, mesh.max_vertices, mesh.max_primitives);
+                let mv = mesh.max_vertices.min(threads);
+                let mp = mesh.max_primitives.min(threads);
+                let clamped = mesh_output_bytes(outputs, prims, mv, mp);
+                let mut line = format!(
+                    "MESHLOG t={:?} threads={threads} maxV={} maxP={} sv={sv} sp={sp} raw={raw} clampV={mv} clampP={mp} clamped={clamped} over={}",
+                    std::thread::current().id(), mesh.max_vertices, mesh.max_primitives,
+                    clamped.saturating_sub(MESH_OUTPUT_LIMIT),
+                );
+                for (tag, els) in [("V", outputs), ("P", prims)] {
+                    for e in els {
+                        line.push_str(&format!(
+                            " | {tag}:{}:{}:{}:{}:h{}",
+                            e.row.unwrap_or(u32::MAX), e.col, e.cols, e.name, u8::from(e.half)
+                        ));
+                    }
+                }
+                eprintln!("{line}");
+            }
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);
             // shortcut: outputs past the cap even at the lane count are

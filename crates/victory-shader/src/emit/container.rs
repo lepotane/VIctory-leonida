@@ -473,6 +473,41 @@ mod tests {
             .is_err());
     }
 
+    /// The title's pedestrian mesh outputs: every declared column is
+    /// written, so pruning unwritten elements cannot reduce the payload.
+    #[test]
+    fn mesh_output_bytes_counts_every_declared_column() {
+        let cols = [4, 4, 3, 4, 1, 3, 3, 4, 4, 3, 3, 4, 2, 4, 4, 3, 3, 4, 3, 3];
+        let vertex: Vec<_> = cols
+            .iter()
+            .enumerate()
+            .map(|(row, &cols)| SigElement {
+                name: "TEXCOORD".into(),
+                index: row as u32,
+                kind: 0,
+                comp: 9,
+                interp: 1,
+                row: Some(row as u32),
+                col: 0,
+                cols,
+                usage: (1u8 << cols) - 1,
+                half: false,
+            })
+            .collect();
+        assert_eq!(vertex.iter().map(|e| u64::from(e.cols)).sum::<u64>(), 66);
+        // The console declares 128 vertices and 128 lanes: clamping the
+        // maxima to the lane count changes nothing.
+        assert_eq!(mesh_output_bytes(&vertex, &[], 128, 128), 33_792);
+        assert_eq!(mesh_output_bytes(&vertex, &[], 32, 32), 8_448);
+        let live: Vec<_> = vertex.iter().filter(|e| e.usage != 0).cloned().collect();
+        assert_eq!(live.len(), vertex.len());
+        assert_eq!(mesh_output_bytes(&live, &[], 128, 128), 33_792);
+        assert!(mesh_output_bytes(&vertex, &[], 128, 128) > MESH_OUTPUT_LIMIT);
+        // One fewer three-column element would fit (63 * 4 * 128 < 32 KiB).
+        assert_eq!(mesh_output_bytes(&vertex[..19], &[], 128, 128), 32_256);
+        assert!(mesh_output_bytes(&vertex[..19], &[], 128, 128) <= MESH_OUTPUT_LIMIT);
+    }
+
     #[test]
     fn md5_core_matches_the_standard() {
         // Standard MD5 of "abc" with standard padding, through md5_block.
