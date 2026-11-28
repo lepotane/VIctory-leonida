@@ -198,8 +198,11 @@ pub fn run(
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     // The title's FidelityFX calls go through ours when DLSS or frame
     // generation is on (bound as before otherwise).
-    let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
-    show(&exe_name, image.bind_imports(&interposed, policy)?);
+    let fidelity = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
+    // The console's acceleration-structure builder calls go through ours
+    // only with VICTORY_RT_NATIVE=1 (bound as before otherwise).
+    let builder = victory_hle::modules::bvh_builder::Interpose { inner: &fidelity };
+    show(&exe_name, image.bind_imports(&builder, policy)?);
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
