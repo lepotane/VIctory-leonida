@@ -1369,10 +1369,34 @@ fn off_elements(offset: u64, stride: u32, raw: bool, element: u64) -> bool {
     }
 }
 
+/// Whether a shader view names a ray-tracing acceleration structure. The
+/// dimension is the type: a structure view need not name a null resource, so
+/// the descriptor's own type field is what selects the native path.
+fn is_rtas_desc(desc: &[u32; 10]) -> bool {
+    desc[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
+}
+
+fn is_rtas_view(view: &View) -> bool {
+    matches!(view, View::Shader(_, Some(desc)) if is_rtas_desc(desc))
+}
+
+/// A structure view is written to both slots so a shader that picks the raw
+/// twin sees the same host structure, but only while native structures exist.
+fn rtas_twinned(view: &View) -> bool {
+    crate::dxr::fast_enabled() && is_rtas_view(view)
+}
+
 /// Whether `view` has a raw twin when its host slot is made ([`raw_twins`]):
-/// a buffer view or a constant buffer's.
+/// a buffer view, a constant buffer's, or a native structure view.
 fn twinned(view: &View) -> bool {
-    matches!(view, View::Constant(..)) || view_elements(view).is_some()
+    matches!(view, View::Constant(..)) || rtas_twinned(view) || view_elements(view).is_some()
+}
+
+/// Whether a null template may stand in for `view`. A structure view cannot:
+/// a texture template where a shader expects an acceleration structure is a
+/// descriptor mismatch, so the native empty structure must be written instead.
+fn null_template_ok(view: &View) -> bool {
+    !rtas_twinned(view)
 }
 
 /// Whether views off their copy's elements get a copy of their own bytes. On by
@@ -2729,7 +2753,9 @@ impl HostHeap {
         }
         match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => {
-                if !self.copy_null_template(index, null_for_kind(&view)) {
+                if null_template_ok(&view) && self.copy_null_template(index, null_for_kind(&view)) {
+                    // A pre-made template is fine for ordinary views.
+                } else {
                     null_for(&view, self.at(index));
                     self.put(index);
                 }
@@ -3038,14 +3064,26 @@ impl HostHeap {
     pub(crate) fn make_at(&self, index: u32, view: &View) {
         let kept = make_twinned(view, self.at(index), self.twin(index));
         if kept.is_none() {
-            if !self.copy_null_template(index, null_for_kind(view)) {
+            if rtas_twinned(view) {
+                // No host structure resolved yet: the empty structure is the
+                // only safe null descriptor for the dimension the shader uses.
+                null_for(view, self.at(index));
+                if let (Some(twin_at), View::Shader(_, Some(desc))) = (self.twin(index), view) {
+                    null_like(desc, twin_at);
+                }
+                self.put(index);
+            } else if null_template_ok(view)
+                && self.copy_null_template(index, null_for_kind(view))
+            {
+                // A pre-made template is fine for ordinary views.
+            } else {
                 null_for(view, self.at(index));
                 self.put(index);
             }
         } else {
             self.put(index);
         }
-        self.twin_made(index, kept.is_some() && twinned(view));
+        self.twin_made(index, kept.is_some() || (kept.is_none() && rtas_twinned(view)));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
         self.write_address(index, kept.is_some().then_some(view));
         self.keep(index, kept.flatten());
@@ -4475,13 +4513,10 @@ fn make_twinned(
             Some(Some(shadow.buffer.clone()))
         }
         View::Shader(resource, desc) => {
-            // A null resource with a raytracing-AS dimension names a guest
-            // TLAS. With native structures active it must point at the host
-            // structure that replaced it, not at the guest address.
-            if *resource == 0
-                && desc.is_some_and(|d| d[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32)
-                && crate::dxr::enabled()
-            {
+            // A raytracing-AS dimension names a guest TLAS even when the
+            // title describes a resource. With native structures active the
+            // view must point at the host structure, not the guest address.
+            if desc.is_some_and(|d| is_rtas_desc(&d)) && crate::dxr::enabled() {
                 let words = desc.unwrap();
                 let guest_tlas_va = u64::from(words[4]) | (u64::from(words[5]) << 32);
                 let Some((location, tlas)) = crate::dxr::tlas_srv(guest_tlas_va) else {
@@ -4497,9 +4532,12 @@ fn make_twinned(
                         },
                     },
                 };
-                // SAFETY: a slot of our heap; `tlas` keeps the memory alive.
+                // SAFETY: slots of our heap; `tlas` keeps the memory alive.
                 unsafe {
                     device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&view), at);
+                    if let Some(twin) = twin {
+                        device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&view), twin);
+                    }
                 }
                 return Some(Some(tlas));
             }

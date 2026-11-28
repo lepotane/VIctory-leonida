@@ -53,6 +53,15 @@ use windows_sys::Win32::System::Memory::{
 /// Required acceleration-structure and scratch alignment.
 const AS_ALIGN: u64 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64;
 
+/// Ceiling for structures kept in the guest-to-host registry. Above it the
+/// oldest bottom-level slots whose owning fence and TLAS grace have completed
+/// are retired; top-level slots stay until a new build supersedes them.
+const RESIDENT_AS_LIMIT: usize = 1024;
+
+/// At most this many complete builds are recorded in one title frame. The
+/// bridges otherwise let a streaming burst queue an unbounded build storm.
+const MAX_FULL_REBUILDS_PER_FRAME: u32 = 4;
+
 /// The host's CPU address reservation for shader-by-address reads. GPU VAs are
 /// checked against it so a scratch/result buffer can never alias that window.
 const CPU_RESERVATION_LO: u64 = 1 << 32;
@@ -345,6 +354,12 @@ impl<R> AsRegistry<R> {
             ..slot
         };
         self.slots.insert(key, slot)
+    }
+
+    /// Removes a mapping by guest key, returning it so its resource can be
+    /// retired at a fence. A rejected (unaligned or null) key removes nothing.
+    pub fn remove(&mut self, guest_va: u64) -> Option<AsSlot<R>> {
+        Self::key(guest_va).and_then(|key| self.slots.remove(&key))
     }
 }
 
@@ -1101,6 +1116,9 @@ impl AccelerationStructure {
 pub struct DxrCore {
     device: ID3D12Device,
     dev5: ID3D12Device5,
+    /// Enhanced-barrier support reported by the device. When false the bridge
+    /// falls back to resource-scoped legacy UAV barriers.
+    enhanced_barriers: bool,
 }
 
 #[allow(dead_code)]
@@ -1112,9 +1130,21 @@ impl DxrCore {
         }
         // SAFETY-free: `cast` is a COM query; `tier_1_1` already confirmed it.
         let dev5 = device.cast::<ID3D12Device5>().ok()?;
+        // SAFETY: the API fills `options`; both pointers are live for the call.
+        let mut options12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        let enhanced_barriers = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut options12).cast(),
+                size_of_val(&options12) as u32,
+            )
+        }
+        .is_ok()
+            && options12.EnhancedBarriersSupported.0 != 0;
         Some(Self {
             device: device.clone(),
             dev5,
+            enhanced_barriers,
         })
     }
 
@@ -1284,6 +1314,12 @@ struct DxrState {
     tlas_epoch: u64,
     completed_tlas_epoch: u64,
     retired_as: Vec<(u64, u64, ID3D12Resource)>,
+    /// Title frame the rebuild budget belongs to, and builds used in it.
+    rebuild_frame: u64,
+    rebuild_count: u32,
+    /// Bottom-level slots in registration order: guest key, generation, owning
+    /// fence and the TLAS epoch after which no queued query can reference it.
+    blas_lru: Vec<(u64, u64, u64, u64)>,
 }
 
 impl Default for DxrState {
@@ -1297,6 +1333,9 @@ impl Default for DxrState {
             tlas_epoch: 0,
             completed_tlas_epoch: 0,
             retired_as: Vec::new(),
+            rebuild_frame: 0,
+            rebuild_count: 0,
+            blas_lru: Vec::new(),
         }
     }
 }
@@ -1320,8 +1359,37 @@ const STAT_EXTRACT: usize = 3;
 const STAT_SKIPPED: usize = 4;
 const STAT_TLAS_SRVS: usize = 5;
 
+/// Cheap mirror of activation for descriptor hot paths, which must not take
+/// the state lock once per view. `enabled` remains the authoritative check.
+static ACTIVE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn fast_enabled() -> bool {
+    ACTIVE.load(Relaxed) != 0
+}
+
 fn bump(counter: usize) {
     STATS[counter].fetch_add(1, Relaxed);
+}
+
+/// Builds refused by the per-frame budget, and slots retired by the residency
+/// ceiling. Both are reported in the once-per-frame line.
+static CAPPED_REBUILDS: AtomicU64 = AtomicU64::new(0);
+static AS_EVICTED: AtomicU64 = AtomicU64::new(0);
+
+/// One slot of the frame's build budget. Every host build is a full rebuild
+/// (there is no source structure to update), so all of them count.
+fn take_rebuild_slot(state: &mut DxrState) -> bool {
+    let frame = crate::frame::current();
+    if frame != state.rebuild_frame {
+        state.rebuild_frame = frame;
+        state.rebuild_count = 0;
+    }
+    if state.rebuild_count >= MAX_FULL_REBUILDS_PER_FRAME {
+        CAPPED_REBUILDS.fetch_add(1, Relaxed);
+        return false;
+    }
+    state.rebuild_count = state.rebuild_count.saturating_add(1);
+    true
 }
 
 /// Whether the native runtime is active. The switch is checked before the
@@ -1345,6 +1413,10 @@ pub(crate) struct DxrSubmission {
     #[allow(dead_code)]
     allocator: ID3D12CommandAllocator,
     resources: Vec<ID3D12Resource>,
+    /// Structures this submission built, named by the fallback barriers when
+    /// enhanced barriers are unavailable.
+    blas_resources: Vec<ID3D12Resource>,
+    tlas_resources: Vec<ID3D12Resource>,
     #[allow(dead_code)]
     kept_shadows: Vec<Arc<crate::shadow::Shadow>>,
 }
@@ -1413,16 +1485,20 @@ pub(crate) fn activate(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> boo
     })();
     match built {
         Ok((va, resource)) => {
+            let enhanced_barriers = core.enhanced_barriers;
             state.empty = Some((va, resource));
             state.core = Some(core);
+            ACTIVE.store(1, Relaxed);
             tracing::info!(
                 tier = D3D12_RAYTRACING_TIER_1_1.0,
                 empty_tlas = format_args!("{va:#x}"),
+                enhanced_barriers,
                 "dxr: native acceleration-structure runtime active (VICTORY_DXR)"
             );
             true
         }
         Err(e) => {
+            ACTIVE.store(0, Relaxed);
             tracing::warn!(error = %e, "dxr: the empty structure could not be built");
             false
         }
@@ -1438,11 +1514,13 @@ pub(crate) fn log_stats(frames: f64) {
     let [blas, tlas, copies, extract, skipped, srvs] =
         [0, 1, 2, 3, 4, 5].map(|i| STATS[i].swap(0, Relaxed));
     let (accepted, rejected) = own_space_stats();
+    let capped = CAPPED_REBUILDS.swap(0, Relaxed);
+    let evicted = AS_EVICTED.swap(0, Relaxed);
     let resident = lock_runtime()
         .as_ref()
         .map_or(0, |s| s.registry.len());
     tracing::info!(
-        "native DXR per frame: blas={:.1} tlas={:.1} copies={:.1} extract={:.1} skipped={:.1} tlas_srvs={:.1} (own_space accepted={accepted} rejected={rejected}; resident_as={resident})",
+        "native DXR per frame: blas={:.1} tlas={:.1} copies={:.1} extract={:.1} skipped={:.1} tlas_srvs={:.1} capped={capped} evicted={evicted} (own_space accepted={accepted} rejected={rejected}; resident_as={resident})",
         blas as f64 / frames,
         tlas as f64 / frames,
         copies as f64 / frames,
@@ -1527,10 +1605,27 @@ fn guest_bytes(va: u64, len: u64) -> Result<Vec<u8>, String> {
     Ok(unsafe { std::slice::from_raw_parts((va as usize) as *const u8, len as usize) }.to_vec())
 }
 
+/// `ALLOW_COMPACTION` together with `ALLOW_UPDATE` is an invalid build
+/// combination: the two allocation strategies contradict each other. The host
+/// always builds into a fresh destination, so an update request has no source
+/// to update and is stripped; whichever update flag survives must not drag a
+/// compaction request with it.
+fn without_compaction_with_update(raw: u32) -> u32 {
+    const ALLOW_UPDATE: u32 =
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+    const ALLOW_COMPACTION: u32 =
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+    if raw & ALLOW_UPDATE != 0 {
+        raw & !ALLOW_COMPACTION
+    } else {
+        raw
+    }
+}
+
 fn sanitize_blas_flags(raw: u32) -> u32 {
     const PERFORM_UPDATE: u32 =
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
-    raw & !PERFORM_UPDATE
+    without_compaction_with_update(raw & !PERFORM_UPDATE)
 }
 
 fn sanitize_tlas_flags(raw: u32) -> u32 {
@@ -1542,7 +1637,13 @@ fn sanitize_tlas_flags(raw: u32) -> u32 {
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
     const PREFER_FAST_TRACE: u32 =
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
-    (raw & !(ALLOW_UPDATE | PERFORM_UPDATE | PREFER_FAST_BUILD)) | PREFER_FAST_TRACE
+    const ALLOW_COMPACTION: u32 =
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+    without_compaction_with_update(
+        (raw
+            & !(ALLOW_UPDATE | PERFORM_UPDATE | PREFER_FAST_BUILD | ALLOW_COMPACTION))
+            | PREFER_FAST_TRACE,
+    )
 }
 
 fn index_format_info(raw: u32) -> Option<(u64, DXGI_FORMAT)> {
@@ -1581,6 +1682,108 @@ fn global_uav_barrier() -> D3D12_RESOURCE_BARRIER {
                 pResource: ManuallyDrop::new(None),
             }),
         },
+    }
+}
+
+/// The distinct ordering points in one bridge submission. A single whole-GPU
+/// UAV flush told the driver to wait for everything, including work that had
+/// nothing to do with the structures we built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarrierPhase {
+    /// Geometry and instance uploads before any structure build reads them.
+    Prelude,
+    /// Bottom-level build writes before a top-level build reads them.
+    Build,
+    /// Structure writes before an acceleration-structure copy reads them.
+    Copy,
+    /// Structure writes before shader ray queries read them.
+    Flush,
+}
+
+fn enhanced_global_barrier(phase: BarrierPhase) -> D3D12_GLOBAL_BARRIER {
+    let build = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+    let copy_as = D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE;
+    let read = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ;
+    let write = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
+    match phase {
+        BarrierPhase::Prelude => D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COPY
+                | D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                | D3D12_BARRIER_SYNC_ALL_SHADING,
+            SyncAfter: build,
+            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: read,
+        },
+        BarrierPhase::Build => D3D12_GLOBAL_BARRIER {
+            SyncBefore: build,
+            SyncAfter: build,
+            AccessBefore: write,
+            AccessAfter: read,
+        },
+        BarrierPhase::Copy => D3D12_GLOBAL_BARRIER {
+            SyncBefore: build | copy_as,
+            SyncAfter: copy_as,
+            AccessBefore: write,
+            AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+        },
+        BarrierPhase::Flush => D3D12_GLOBAL_BARRIER {
+            SyncBefore: build | copy_as,
+            SyncAfter: D3D12_BARRIER_SYNC_RAYTRACING | D3D12_BARRIER_SYNC_ALL_SHADING,
+            AccessBefore: write,
+            AccessAfter: read,
+        },
+    }
+}
+
+fn enhanced_barrier_group(barriers: &[D3D12_GLOBAL_BARRIER]) -> D3D12_BARRIER_GROUP {
+    D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: barriers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pGlobalBarriers: barriers.as_ptr(),
+        },
+    }
+}
+
+/// Legacy fallback: name the buffers this submission built instead of
+/// stalling on every UAV in the device. Kept for devices without the enhanced
+/// interface; the ordering points are the same as above.
+fn scoped_uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: ManuallyDrop::new(Some(resource.clone())),
+            }),
+        },
+    }
+}
+
+fn emit_barriers(
+    list4: &ID3D12GraphicsCommandList4,
+    list7: Option<&ID3D12GraphicsCommandList7>,
+    phases: &[BarrierPhase],
+    resources: &[ID3D12Resource],
+) {
+    if let Some(list7) = list7 {
+        let barriers: Vec<D3D12_GLOBAL_BARRIER> =
+            phases.iter().copied().map(enhanced_global_barrier).collect();
+        let groups = [enhanced_barrier_group(&barriers)];
+        // SAFETY: `groups` and the barrier array it points at are both alive
+        // for the duration of the call; the list is open and belongs here.
+        unsafe { list7.Barrier(&groups) };
+    } else if !resources.is_empty() {
+        for resource in resources {
+            // SAFETY: each named buffer is kept alive by this submission.
+            unsafe { list4.ResourceBarrier(&[scoped_uav_barrier(resource)]) };
+        }
+    } else {
+        for _ in phases {
+            // SAFETY: the list is open; a whole-device flush preserves order
+            // where no built resource is known yet.
+            unsafe { list4.ResourceBarrier(&[global_uav_barrier()]) };
+        }
     }
 }
 
@@ -1645,6 +1848,12 @@ fn register_built(
     let (va, bytes, resource, scratch_va, scratch_bytes, scratch_resource) = built.into_parts();
     let _ = state.pool.defer(scratch_va, scratch_bytes, "scratch", 1);
     sub.resources.push(scratch_resource);
+    // Name the built buffers in fallback barriers too: an enhanced-capable
+    // device takes the phase groups instead.
+    match kind {
+        AsKind::Blas => sub.blas_resources.push(resource.clone()),
+        AsKind::Tlas => sub.tlas_resources.push(resource.clone()),
+    }
     // Keep superseded structures alive across subsequent submissions and TLAS
     // rebuilds so in-flight ray queries never read freed AS memory.
     if let Some(old) = state.registry.insert(
@@ -1667,6 +1876,13 @@ fn register_built(
             .retired_as
             .push((release_fence, release_epoch, old.resource));
     }
+    if kind == AsKind::Blas {
+        let generation = state.registry.generation();
+        let release_epoch = state.tlas_epoch.saturating_add(2);
+        state
+            .blas_lru
+            .push((key, generation, sub.fence, release_epoch));
+    }
     va
 }
 
@@ -1677,10 +1893,13 @@ fn replay_blas(
     flags: u32,
     geoms: Vec<GeometrySpec>,
     sub: &mut DxrSubmission,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let key = dest & !0xFF;
     if key == 0 || geoms.is_empty() {
         return Err("dxr: empty bottom-level destination or geometry list".to_owned());
+    }
+    if !take_rebuild_slot(state) {
+        return Ok(false);
     }
     let mut descriptions = Vec::with_capacity(geoms.len());
     let mut has_active = false;
@@ -1864,7 +2083,7 @@ fn replay_blas(
     let built = state.core.as_ref().unwrap().build(list, &inputs)?;
     register_built(state, built, key, AsKind::Blas, sub);
     bump(STAT_BLAS);
-    Ok(())
+    Ok(true)
 }
 
 fn replay_tlas(
@@ -1875,10 +2094,13 @@ fn replay_tlas(
     instances: u32,
     instance_va: u64,
     sub: &mut DxrSubmission,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let key = dest & !0xFF;
     if key == 0 {
         return Err("dxr: empty top-level destination".to_owned());
+    }
+    if !take_rebuild_slot(state) {
+        return Ok(false);
     }
     let (va, count) = if instances == 0 || instance_va == 0 {
         (0u64, 0u32)
@@ -1899,7 +2121,7 @@ fn replay_tlas(
     let built = state.core.as_ref().unwrap().build(list, &inputs)?;
     register_built(state, built, key, AsKind::Tlas, sub);
     bump(STAT_TLAS);
-    Ok(())
+    Ok(true)
 }
 
 /// Replays the bridge's queued descriptions on the submission thread. The
@@ -1929,41 +2151,62 @@ pub(crate) fn record_submission(lists: &mut Vec<Option<ID3D12CommandList>>, fenc
         return false;
     };
     let Ok(list4) = list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    let enhanced = state.core.as_ref().is_some_and(|core| core.enhanced_barriers);
+    // Enhanced barriers and legacy barriers must not be mixed on one list.
+    // The cast is checked per submission so an old runtime can still fall back.
+    let list7 = if enhanced {
+        list.cast::<ID3D12GraphicsCommandList7>().ok()
+    } else {
+        None
+    };
     let _ = state.pool.submit(fence);
     let mut sub = DxrSubmission {
         fence,
         tlas_epoch: 0,
         allocator,
         resources: Vec::new(),
+        blas_resources: Vec::new(),
+        tlas_resources: Vec::new(),
         kept_shadows: Vec::new(),
     };
+    let mut prelude_done = false;
     let mut blas_built = false;
     let mut any_built = false;
     for op in ops {
         let outcome = match op {
             HostOp::BuildBlas { dest, flags, geometries, .. } => {
+                if !prelude_done {
+                    emit_barriers(&list4, list7.as_ref(), &[BarrierPhase::Prelude], &[]);
+                    prelude_done = true;
+                }
                 let res = replay_blas(state, &list4, dest, flags, geometries, &mut sub);
-                if res.is_ok() {
+                if res == Ok(true) {
                     blas_built = true;
                     any_built = true;
                 }
-                res
+                res.map(|_| ())
             }
             HostOp::BuildTlas { dest, flags, instances, instance_descs, .. } => {
+                if !prelude_done {
+                    emit_barriers(&list4, list7.as_ref(), &[BarrierPhase::Prelude], &[]);
+                    prelude_done = true;
+                }
                 if blas_built {
-                    // SAFETY: `list4` is open; flush BLAS writes before TLAS reads them.
-                    unsafe { list4.ResourceBarrier(&[global_uav_barrier()]) };
+                    emit_barriers(&list4, list7.as_ref(), &[BarrierPhase::Build], &sub.blas_resources);
                     blas_built = false;
                 }
                 let res = replay_tlas(state, &list4, dest, flags, instances, instance_descs, &mut sub);
-                if res.is_ok() {
+                if res == Ok(true) {
                     state.tlas_epoch = state.tlas_epoch.saturating_add(1);
                     sub.tlas_epoch = state.tlas_epoch;
                     any_built = true;
                 }
-                res
+                res.map(|_| ())
             }
             HostOp::Copy { .. } => {
+                let mut built = sub.blas_resources.clone();
+                built.extend(sub.tlas_resources.iter().cloned());
+                emit_barriers(&list4, list7.as_ref(), &[BarrierPhase::Copy], &built);
                 bump(STAT_COPIES);
                 Ok(())
             }
@@ -1980,8 +2223,9 @@ pub(crate) fn record_submission(lists: &mut Vec<Option<ID3D12CommandList>>, fenc
     if !any_built {
         return false;
     }
-    // SAFETY: `list4` is open; flush AS writes before downstream shaders read TLAS SRVs.
-    unsafe { list4.ResourceBarrier(&[global_uav_barrier()]) };
+    let mut built = sub.blas_resources.clone();
+    built.extend(sub.tlas_resources.iter().cloned());
+    emit_barriers(&list4, list7.as_ref(), &[BarrierPhase::Flush], &built);
     // SAFETY: every recorded build has finished; the list is closed once.
     if unsafe { list4.Close() }.is_err() {
         return false;
@@ -1990,6 +2234,49 @@ pub(crate) fn record_submission(lists: &mut Vec<Option<ID3D12CommandList>>, fenc
     lists.push(Some(cmd));
     state.pending.push(sub);
     true
+}
+
+/// Picks the oldest registry slots that may be retired, without touching their
+/// resources: the caller owns the fence-keyed release. Generic so the policy is
+/// testable without a device.
+fn evict_resident<R>(
+    registry: &mut AsRegistry<R>,
+    lru: &mut Vec<(u64, u64, u64, u64)>,
+    limit: usize,
+    fence: u64,
+    completed_epoch: u64,
+) -> Vec<(AsSlot<R>, u64)> {
+    let excess = registry.len().saturating_sub(limit);
+    let mut evicted = Vec::new();
+    if excess > 0 {
+        let mut at = 0usize;
+        while at < lru.len() && evicted.len() < excess {
+            let (key, generation, entry_fence, release_epoch) = lru[at];
+            let Some(live) = registry.get(key) else {
+                lru.remove(at);
+                continue;
+            };
+            if live.generation != generation || live.kind != AsKind::Blas {
+                at += 1;
+                continue;
+            }
+            if entry_fence > fence || completed_epoch < release_epoch {
+                at += 1;
+                continue;
+            }
+            lru.remove(at);
+            let Some(slot) = registry.remove(key) else { continue };
+            evicted.push((slot, release_epoch));
+        }
+    }
+    // Superseded slots leave the registry at build time; their LRU records
+    // must not outlive them even when there is no pressure to evict.
+    let live = &*registry;
+    lru.retain(|(key, generation, _, _)| {
+        live.get(*key)
+            .is_some_and(|slot| slot.generation == *generation)
+    });
+    evicted
 }
 
 /// The host has waited for `fence`: only now may this submission's buffers
@@ -2007,6 +2294,23 @@ pub(crate) fn finish(fence: u64) {
         .retired_as
         .retain(|(rel_fence, rel_epoch, _)| fence < *rel_fence || completed_epoch < *rel_epoch);
     let _ = state.pool.complete(fence);
+
+    // A bounded registry keeps streaming from growing it without limit. Only
+    // bottom-level slots are evicted, and only once both their owning fence
+    // and the TLAS epoch that could reference them have completed. The old
+    // retirement path (and its grace) still owns the actual resource release.
+    for (slot, release_epoch) in evict_resident(
+        &mut state.registry,
+        &mut state.blas_lru,
+        RESIDENT_AS_LIMIT,
+        fence,
+        completed_epoch,
+    ) {
+        state
+            .retired_as
+            .push((fence.saturating_add(4), release_epoch, slot.resource));
+        AS_EVICTED.fetch_add(1, Relaxed);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2468,6 +2772,143 @@ mod tests {
             Some((4, DXGI_FORMAT_R32_UINT))
         );
         assert_eq!(index_format_info(DXGI_FORMAT_UNKNOWN.0 as u32), None);
+    }
+
+    #[test]
+    fn compaction_is_stripped_only_with_update() {
+        let allow_update =
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+        let allow_compaction =
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+        let perform_update =
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+        let fast_trace =
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+
+        let both = sanitize_blas_flags(allow_update | allow_compaction | perform_update | fast_trace);
+        assert_eq!(both & (perform_update | allow_compaction), 0);
+        assert_ne!(both & allow_update, 0, "a valid update allocation is preserved");
+        assert_ne!(both & fast_trace, 0);
+        let compaction_only = sanitize_blas_flags(allow_compaction | fast_trace);
+        assert_ne!(
+            compaction_only & allow_compaction,
+            0,
+            "compaction without an update is a legal request"
+        );
+        let tlas = sanitize_tlas_flags(allow_update | allow_compaction | fast_trace);
+        assert_eq!(tlas & (allow_update | allow_compaction), 0);
+        assert_ne!(tlas & fast_trace, 0);
+    }
+
+    #[test]
+    fn barrier_phases_are_distinct_and_ordered() {
+        use std::collections::HashSet;
+        let phases = [
+            BarrierPhase::Prelude,
+            BarrierPhase::Build,
+            BarrierPhase::Copy,
+            BarrierPhase::Flush,
+        ];
+        let signatures: HashSet<_> = phases
+            .iter()
+            .map(|&phase| {
+                let b = enhanced_global_barrier(phase);
+                (
+                    b.SyncBefore.0,
+                    b.SyncAfter.0,
+                    b.AccessBefore.0,
+                    b.AccessAfter.0,
+                )
+            })
+            .collect();
+        assert_eq!(signatures.len(), phases.len(), "each phase has its own scope");
+        let build = enhanced_global_barrier(BarrierPhase::Build);
+        assert_eq!(
+            build.SyncBefore,
+            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+        );
+        assert_eq!(
+            build.AccessBefore,
+            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+        );
+        assert_eq!(
+            build.AccessAfter,
+            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+        );
+        let group = enhanced_barrier_group(&[build]);
+        assert_eq!(group.NumBarriers, 1);
+        assert_eq!(group.Type, D3D12_BARRIER_TYPE_GLOBAL);
+    }
+
+    #[test]
+    fn full_rebuilds_are_capped_at_four_per_frame() {
+        let _guard = gate();
+        let mut state = DxrState::default();
+        let frame = crate::frame::current();
+        state.rebuild_frame = frame;
+        assert_eq!((0..4).filter(|_| take_rebuild_slot(&mut state)).count(), 4);
+        assert!(!take_rebuild_slot(&mut state));
+        assert_eq!(state.rebuild_count, MAX_FULL_REBUILDS_PER_FRAME);
+        crate::frame::test_advance();
+        assert!(
+            take_rebuild_slot(&mut state),
+            "the next frame gets a fresh budget"
+        );
+        assert_eq!(state.rebuild_count, 1);
+        CAPPED_REBUILDS.store(0, Relaxed);
+        GATE.release();
+    }
+
+    #[test]
+    fn registry_remove_only_touches_the_aligned_key() {
+        let mut registry = AsRegistry::new();
+        let guest = DEFAULT_HEAP_VA_BASE + 0x100;
+        registry.insert(
+            guest,
+            AsSlot {
+                va: 1,
+                bytes: 64,
+                generation: 0,
+                kind: AsKind::Blas,
+                resource: "a",
+            },
+        );
+        assert!(registry.remove(guest + 1).is_none());
+        let removed = registry.remove(guest).unwrap();
+        assert_eq!(removed.resource, "a");
+        assert!(!registry.contains(guest));
+        assert!(registry.remove(guest).is_none());
+    }
+
+    #[test]
+    fn residency_evicts_only_old_fence_complete_bottom_level_slots() {
+        let mut registry = AsRegistry::new();
+        let mut lru = Vec::new();
+        for i in 0..4u64 {
+            let key = DEFAULT_HEAP_VA_BASE + 0x100 * (i + 1);
+            let kind = if i == 1 { AsKind::Tlas } else { AsKind::Blas };
+            registry.insert(
+                key,
+                AsSlot {
+                    va: key,
+                    bytes: 4096,
+                    generation: 0,
+                    kind,
+                    resource: i.to_string(),
+                },
+            );
+            // Entry 3's TLAS grace has not ended; entry 1 is a TLAS.
+            let entry_fence = 10;
+            let release_epoch = if i == 3 { 9 } else { 4 };
+            lru.push((key, registry.generation(), entry_fence, release_epoch));
+        }
+        let evicted = evict_resident(&mut registry, &mut lru, 2, 10, 5);
+        let names: Vec<_> = evicted.iter().map(|(slot, _)| slot.resource.as_str()).collect();
+        assert_eq!(names, ["0", "2"], "a TLAS and an ungraced slot are skipped");
+        assert_eq!(evicted[0].1, 4);
+        assert_eq!(lru.len(), 2, "superseded records are pruned");
+        assert!(registry.contains(DEFAULT_HEAP_VA_BASE + 0x200));
+        assert!(!registry.contains(DEFAULT_HEAP_VA_BASE + 0x100));
     }
 
     #[test]
