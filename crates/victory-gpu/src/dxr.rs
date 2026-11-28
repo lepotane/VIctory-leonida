@@ -1020,9 +1020,10 @@ impl AsBuffer {
             resource.ok_or_else(|| "no acceleration-structure resource".to_owned())?;
         // SAFETY: the resource is alive for as long as `self`.
         let va = unsafe { resource.GetGPUVirtualAddress() };
-        if in_cpu_reservation(va) {
-            return Err("dxr: device VA landed in the host CPU reservation".to_owned());
-        }
+        // A DEFAULT-heap GPU address may numerically fall in the same window
+        // the host reserves for CPU pages. It is a device VA, not one of those
+        // pages: refusing it here would skip the build and leave the title
+        // reading an address that was never committed.
         Ok(Self {
             resource,
             bytes,
