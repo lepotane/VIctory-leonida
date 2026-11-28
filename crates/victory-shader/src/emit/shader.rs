@@ -29,6 +29,15 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
+/// The root SRV `t<SLOT_VIEW_ADDRESSES>` in [`ROOT_CBV_SPACE`] of a shader that
+/// reads a view's title address out of a descriptor it picks from the view
+/// heap at an index it computes (SM 6.6 dynamic resources): a raw buffer of
+/// [`SLOT_STRIDES_COUNT`] pairs of dwords, the low and high halves of the
+/// title address of the view at heap slot `i`. The console's buffer
+/// descriptors hold that address in dwords 0 and 1; code that only takes the
+/// address of a ray-tracing structure needs it, and a computed index cannot
+/// be turned into a bind-time `USER_VIEW_ADDRESS` as a table's can.
+pub const SLOT_VIEW_ADDRESSES: u8 = 251;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
