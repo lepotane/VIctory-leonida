@@ -95,6 +95,9 @@ mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
+mod rayquery_lift;
+#[cfg(all(test, windows))]
+mod rayquery_tests;
 mod rect;
 mod sampler;
 mod shader;
