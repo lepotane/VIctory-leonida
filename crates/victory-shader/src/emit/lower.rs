@@ -3137,6 +3137,45 @@ impl<'a> Lower<'a> {
         Some((lo, hi))
     }
 
+    /// The title address (low, high dword) of the buffer view a descriptor
+    /// picked from the resource heap at a computed index names, as the host
+    /// keeps it ([`super::shader::SLOT_VIEW_ADDRESSES`]); none for a
+    /// descriptor from anywhere else. A dynamic heap index comes from memory
+    /// the code reads at run time, so no bind-time `USER_VIEW_ADDRESS` can
+    /// name its view. The first two dwords of the console's descriptor hold
+    /// the address; the other two have no host value here.
+    fn heap_view_address(&mut self, site: Site, first: u8) -> Option<(V, V)> {
+        use super::shader::{SLOT_STRIDES_COUNT, SLOT_VIEW_ADDRESSES};
+        let a = self.scalar.get(&site).copied()?;
+        let rp = *self.x.native.layout.get(a.param)?;
+        if rp.root != RootType::ResourceHeap {
+            return None;
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let index = self.heap_index(site, first, false).ok()?;
+        let last = self.s.m.i32(SLOT_STRIDES_COUNT - 1);
+        let index = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+        self.s.m.tag(index, Tag::Clamp);
+        let three = self.s.m.i32(3);
+        let byte = self.s.m.bin(c, Bin::Shl, index, three);
+        let h = self.s.root_srv_handle(SLOT_VIEW_ADDRESSES);
+        let undef = self.s.m.undef(i32t);
+        let mask = self.s.m.i8(3);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, undef, mask, align],
+        );
+        let f0 = self.s.m.extract(c, r, 0);
+        let f1 = self.s.m.extract(c, r, 1);
+        Some((self.as_int(f0), self.as_int(f1)))
+    }
+
     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
     fn address_plus(&mut self, lo: V, hi: V, off: i32) -> (V, V) {
         if off == 0 {
@@ -3560,9 +3599,13 @@ impl<'a> Lower<'a> {
         let &m = self.x.st.masks.get(&lo).ok_or(LANE_MASK)?;
         // A mask that holds lanes outside EXEC where it is written (the complement of one,
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
-        // host waves know every lane runs that block.
+        // host waves know every lane runs that block. A wave32 program has every lane of its
+        // wave in one host wave: written and read where all lanes run, a ballot there gives
+        // the whole value the scalar code holds.
         let made = self.def_block.get(&lo).copied();
-        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
+        let whole = !self.local
+            && made.is_none_or(|b| self.all_lanes(b))
+            && (self.exchange.is_some() || (!self.x.native.wave64 && self.all_lanes(self.cur_ir)));
         if !self.x.st.active.contains(&lo) && !whole {
             if self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));
@@ -6589,6 +6632,29 @@ impl<'a> Lower<'a> {
             // from the host, the other dwords have no value.
             if count <= 4
                 && let Some((lo, hi)) = self.view_address(site)
+            {
+                for k in 0..count {
+                    let reg = Reg::S(code + k as u8);
+                    match k {
+                        0 => self.write(inst, reg, lo, None),
+                        1 => self.write(inst, reg, hi, None),
+                        _ => {
+                            if let Some(v) = inst.write(reg) {
+                                self.vals.insert(v, Val::Missing(OTHER));
+                                self.stale.insert(v);
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            // A view picked from the resource heap by an index the code
+            // computes: the host mirrors the title address of every heap
+            // view in a buffer the shader indexes the same way. Dwords 0 and
+            // 1 are that address (a ray-tracing structure the code walks by
+            // address); the rest have no host value.
+            if count <= 4
+                && let Some((lo, hi)) = self.heap_view_address(site, 0)
             {
                 for k in 0..count {
                     let reg = Reg::S(code + k as u8);
@@ -13576,5 +13642,77 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    /// The trace shaders pick a ray-tracing structure's view from the
+    /// resource heap at an index they read out of a buffer (SM 6.6): the
+    /// descriptor load has no bind-time table slot, so its address is
+    /// `ResourceHeap` plus a computed term. Its first two dwords are the
+    /// title address the code walks, not a view to read through.
+    #[test]
+    fn a_view_address_picked_by_a_dynamic_heap_index_lowers() {
+        use super::super::{SLOT_VIEW_ADDRESSES, validator};
+        // SOP2 `s_lshl_b32 s2, s0, 5` (the descriptor index, in dwords).
+        const fn shl(dst: u8, src: u8, amount: u8) -> u32 {
+            0x8000_0000 | 0x1e << 23 | (dst as u32) << 16 | (amount as u32) << 8 | src as u32
+        }
+        // SMEM `s_load_dwordx4 s[dst:dst+3], s[base:base+1], soffset`.
+        const fn load4(dst: u8, base: u8, soffset: u8) -> [u32; 2] {
+            [
+                0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+                (soffset as u32) << 25,
+            ]
+        }
+        let words = [
+            0xBE85_0380, // s_mov_b32 s5, 0 (high half of the heap address)
+            0xBE87_0380, // s_mov_b32 s7, 0 (high half of the table address)
+            shl(2, 0, 5),
+            load4(8, 4, 2)[0],
+            load4(8, 4, 2)[1],
+            load4(16, 6, 125)[0],
+            load4(16, 6, 125)[1],
+            0x800C_0908, // s_add_u32 s12, s8, s9 (reads both address dwords)
+            0x7E00_020C, // v_mov_b32 v0, s12
+            0xE01C_0000,
+            0x8004_0000, // buffer_store_dword v0, off, s[16:19], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        let param = |root, user_data, slot, sgprs| RootParam {
+            root,
+            table_offset_dwords: 0,
+            sgprs,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let layout = vec![
+            param(RootType::Constants, 0, 0, 4),
+            param(RootType::ResourceHeap, 4, 1, 1),
+            // An unused root parameter to give the table its user SGPR.
+            param(RootType::Constants, 5, 2, 1),
+            param(RootType::Table, 6, 3, 1),
+        ];
+        let used = vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 6,
+            slot: 3,
+        }];
+        let lowered = lower_with(&words, layout, used).expect("lower");
+        assert!(
+            lowered.root_srvs.contains(&SLOT_VIEW_ADDRESSES),
+            "a dynamic heap view address must bind the host's address table"
+        );
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            let mut copy = lowered.dxil.clone();
+            let ours = copy[4..20].to_vec();
+            v.validate(&mut copy).expect("DXIL validation failed");
+            assert_eq!(copy[4..20], ours[..], "container hash mismatch");
+        }
     }
 }
