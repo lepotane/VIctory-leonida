@@ -700,3 +700,22 @@ fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
         other => panic!("{:?}", other.map(|_| ())),
     }
 }
+
+#[test]
+fn raw_title_memory_scalar_load_lowers_and_validates() {
+    // A scalar load through SGPRs no root parameter names (s[6:7] here) is
+    // title memory by address: the same lowering the merged geometry
+    // shader's reserved s[8:9] pointer now takes. dxil.dll must accept it.
+    let mut words = vec![
+        0xF400_0303,
+        0xFA00_00B8, // s_load_dword s12, s[6:7], 0xb8
+    ];
+    words.extend_from_slice(&program(false, WHOLE));
+    let (shader, res) = build_compute_shader(&native(&words)).expect("lower");
+    assert!(
+        res.scalar
+            .iter()
+            .any(|(_, a)| a.param == crate::resource::MEMORY)
+    );
+    assert!(shader.root_srvs.contains(&super::SLOT_MEMORY));
+}
