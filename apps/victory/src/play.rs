@@ -111,6 +111,9 @@ const KEPT: &[&str] = &[
 ];
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
+/// The default keyboard-and-mouse profile, written beside the settings on the
+/// first start with that input switched on in the menu.
+const MNK_PROFILE: &str = include_str!("../../../bindings.ini");
 
 const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
 const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
@@ -656,6 +659,19 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    // Keyboard and mouse are off unless the menu switched them on (or `--set`
+    // named a profile). The first such start writes the default profile next
+    // to the settings; an edited or explicitly named profile is left alone.
+    if s.get("VICTORY_MNK").is_some_and(|v| v == "1") && !s.contains_key("VICTORY_MNK_BINDINGS") {
+        let file = home.join("bindings.ini");
+        if !file.is_file() {
+            let _ = std::fs::write(&file, MNK_PROFILE);
+        }
+        if file.is_file() {
+            println!("keyboard and mouse on: keys and sensitivity in {}", file.display());
+            s.insert("VICTORY_MNK_BINDINGS".to_owned(), file.to_string_lossy().into_owned());
+        }
+    }
     // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
     // or a card without DLSS Frame Generation).
     if s.contains_key("VICTORY_FSR_FRAMEGEN") {

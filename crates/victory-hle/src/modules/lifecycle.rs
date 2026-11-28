@@ -263,6 +263,27 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
+/// With the optional keyboard-and-mouse path on, the cursor belongs to the
+/// game while the title has focus. The settings menu releases it: the arrow
+/// comes back so it can move or leave the window. This only changes the
+/// cursor; the window's style and size (including `VICTORY_BORDERLESS`) are
+/// still decided when it is created.
+fn game_owns_cursor(hwnd: HWND) -> bool {
+    if !super::gameinput::mnk::enabled() || unsafe { wm::GetForegroundWindow() } != hwnd {
+        return false;
+    }
+    let menu = victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
+    // SAFETY: a standard arrow cursor, or none; plain cursor calls.
+    unsafe {
+        wm::SetCursor(if menu {
+            wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)
+        } else {
+            std::ptr::null_mut()
+        });
+    }
+    true
+}
+
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND) {
     if hwnd.is_null() {
@@ -288,6 +309,12 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
         end_title("window closed", Box::new(|| {}));
         return 0;
+    }
+    if message == wm::WM_SETCURSOR
+        && (lparam as u16) == wm::HTCLIENT as u16
+        && game_owns_cursor(hwnd)
+    {
+        return 1;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
     // loop on the thread that owns the window, which is the title's. The

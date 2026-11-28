@@ -35,6 +35,11 @@ const GAMEPAD_KIND: u32 = 0x4_0000;
 const STATUS_CONNECTED: u32 = 0x3;
 const ASYNC_ENUMERATION: u32 = 1;
 
+/// An optional keyboard-and-mouse profile feeds the stand-in pad (Windows only).
+#[cfg(windows)]
+#[path = "mnk.rs"]
+pub(super) mod mnk;
+
 /// Gamepad buttons; the title maps each bit to one of its pad buttons.
 const MENU: u32 = 0x1;
 const VIEW: u32 = 0x2;
@@ -116,15 +121,24 @@ trait Source: Send {
 }
 
 /// Whether the F1 settings menu takes input away from the title. The host
-/// suppresses keys on this flag. This port has no mouse device (`Source` has
-/// pads and keys only), so there are no mouse deltas or buttons to discard:
-/// the upstream mouse-suppression fix is a no-op here, and no virtual mouse
-/// is invented for it.
+/// suppresses keys on this flag; the optional keyboard-and-mouse path also
+/// drops its captured cursor movement and gives the arrow back while it holds.
 fn menu_takes_input() -> bool {
     victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
 }
 
+/// Tests that flip the menu flag share this lock so they do not see each
+/// other's flag.
+#[cfg(test)]
+pub(crate) static MENU_FLAG_TEST: Mutex<()> = Mutex::new(());
+
 fn fallback(keys: &[KeyState]) -> PadState {
+    // An opted-in profile replaces the keyboard's stand-in pad. Real host
+    // pads are still merged in by `State::poll`, so a gamepad keeps working.
+    #[cfg(windows)]
+    if let Some(pad) = mnk::sample() {
+        return pad;
+    }
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -1549,11 +1563,11 @@ mod tests {
         release(rest);
     }
 
-    /// The F1 menu suppresses the input this port has: keys. Upstream also
-    /// discards a captured mouse sample, but there is no mouse source here
-    /// to apply it to, so this is the whole suppression.
+    /// The F1 menu takes the keys away from the title; the optional input
+    /// profile checks the same flag before it samples a cursor movement.
     #[test]
-    fn settings_menu_takes_input_and_no_mouse_device_exists() {
+    fn settings_menu_takes_input_from_the_title() {
+        let _guard = lock(&MENU_FLAG_TEST);
         let was = victory_gpu::SETTINGS_MENU_OPEN.swap(true, Ordering::Relaxed);
         assert!(menu_takes_input());
         victory_gpu::SETTINGS_MENU_OPEN.store(was, Ordering::Relaxed);
