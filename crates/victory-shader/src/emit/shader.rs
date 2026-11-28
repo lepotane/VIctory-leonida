@@ -238,6 +238,82 @@ pub(crate) struct Shader {
     pub entry: usize,
 }
 
+/// D3D rejects a signature whose elements share a row but disagree on their
+/// interpolation mode. Only `interp` changes: the row, column and semantic
+/// are what link an output of one stage to the input of the next, and the
+/// console's packing of them must be preserved.
+pub(crate) fn normalize_row_interpolation(elements: &mut [SigElement]) {
+    let mut rows: Vec<u32> = elements.iter().filter_map(|e| e.row).collect();
+    rows.sort_unstable();
+    rows.dedup();
+    for row in rows {
+        let in_row: Vec<usize> = elements
+            .iter()
+            .enumerate()
+            .filter_map(|(at, e)| (e.row == Some(row)).then_some(at))
+            .collect();
+        // System values are already declared correctly by the console (or
+        // by `lower`): dxil.dll insists that SV_VertexID, SV_InstanceID and
+        // SV_Target stay undefined, and SV_IsFrontFace stay constant. Never
+        // overwrite one. Only user semantics are free to follow their row.
+        let system = in_row
+            .iter()
+            .copied()
+            .find(|&at| elements[at].kind != 0 && elements[at].interp != 0);
+        let declared: Vec<usize> = in_row
+            .iter()
+            .copied()
+            .filter(|&at| elements[at].kind == 0 && elements[at].interp != 0)
+            .collect();
+        if declared.is_empty() {
+            continue;
+        }
+        let mode = match system {
+            // A declared system value gives the row its mode.
+            Some(at) => elements[at].interp,
+            None => {
+                let used: Vec<usize> = declared
+                    .iter()
+                    .copied()
+                    .filter(|&at| elements[at].usage != 0)
+                    .collect();
+                let voters = if used.is_empty() { &declared } else { &used };
+                // The most common mode wins; a tie goes to the first element
+                // that uses it. Unused elements follow their row.
+                let mut votes = [0usize; 256];
+                let mut first = [usize::MAX; 256];
+                for (at, &i) in voters.iter().enumerate() {
+                    let m = elements[i].interp as usize;
+                    first[m] = first[m].min(at);
+                    votes[m] += 1;
+                }
+                let mut best = 0;
+                for candidate in 1..256 {
+                    if votes[candidate] > votes[best]
+                        || (votes[candidate] == votes[best] && first[candidate] < first[best])
+                    {
+                        best = candidate;
+                    }
+                }
+                best as u8
+            }
+        };
+        // dxil.dll also insists that an integer (or bool) component uses
+        // constant interpolation, whatever its neighbours voted for.
+        let mode = if in_row
+            .iter()
+            .any(|&at| elements[at].interp != 0 && matches!(elements[at].comp, 1 | 4 | 5))
+        {
+            1
+        } else {
+            mode
+        };
+        for &at in &declared {
+            elements[at].interp = mode;
+        }
+    }
+}
+
 impl Shader {
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
@@ -530,27 +606,14 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
-        if self.pixel {
-            // Reading a per-vertex value with attributeAtVertex needs a
-            // constant input, even when the source declaration was smooth.
-            // D3D requires all components packed into the same register to
-            // share a mode, including the ones the shader never reads.
-            for index in 0..self.inputs.len() {
-                let unused = &self.inputs[index];
-                if unused.kind != 0 || unused.usage != 0 || unused.row.is_none() {
-                    continue;
-                }
-                let mut modes = self.inputs.iter()
-                    .filter(|e| e.row == unused.row && e.usage != 0)
-                    .map(|e| e.interp);
-                if let Some(mode) = modes.next()
-                    && (mode == 1 || unused.comp == 9)
-                    && modes.all(|other| other == mode)
-                {
-                    self.inputs[index].interp = mode;
-                }
-            }
-        }
+        // D3D packs several elements into one register row and insists that
+        // they all declare the same interpolation mode, read or not. Do this
+        // on both signatures and every stage: the mode alone is rewritten,
+        // so stage linkage (row, column, semantic) stays as the title made
+        // it. The elements a program actually reads or writes pick the mode;
+        // if none does, every element of the row votes.
+        normalize_row_interpolation(&mut self.inputs);
+        normalize_row_interpolation(&mut self.outputs);
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -1006,5 +1069,56 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every element packed into a row must leave with one mode, but the
+    /// linkage fields must not move: D3D links stages by row and semantic.
+    #[test]
+    fn row_interpolation_is_unified_without_moving_any_element() {
+        let element = |name: &str, index, kind, comp, interp, row, col, usage| SigElement {
+            name: name.into(),
+            index,
+            kind,
+            comp,
+            interp,
+            row: Some(row),
+            col,
+            cols: 1,
+            usage,
+            half: false,
+        };
+        let mut elements = vec![
+            element("TEXCOORD", 1, 0, 9, 2, 7, 0, 1), // linear
+            element("SV_IsFrontFace", 0, 13, 5, 1, 7, 1, 1), // constant
+            element("COLOR", 0, 0, 9, 4, 7, 2, 0), // unused, follows the row
+            element("SV_VertexID", 0, 1, 5, 0, 7, 3, 1), // undefined stays
+            element("TEXCOORD", 2, 0, 9, 6, 8, 0, 0), // no used element in row
+            element("TEXCOORD", 3, 0, 9, 7, 8, 1, 0),
+        ];
+        let before = elements.clone();
+        normalize_row_interpolation(&mut elements);
+        // Row 7 has an integer element (SV_IsFrontFace), so D3D requires
+        // constant even though the floats voted linear; COLOR follows it.
+        assert!(elements[..3].iter().all(|e| e.interp == 1), "{elements:?}");
+        assert_eq!(elements[3].interp, 0, "undefined is not a mode to unify");
+        // With no used element, the earliest mode of the whole row wins.
+        assert_eq!(elements[4].interp, 6);
+        assert_eq!(elements[5].interp, 6);
+        for (now, was) in elements.iter().zip(&before) {
+            assert_eq!(now.row, was.row);
+            assert_eq!(now.col, was.col);
+            assert_eq!(now.cols, was.cols);
+            assert_eq!(now.name, was.name);
+            assert_eq!(now.index, was.index);
+            assert_eq!(now.kind, was.kind);
+            assert_eq!(now.comp, was.comp);
+            assert_eq!(now.usage, was.usage);
+            assert_eq!(now.half, was.half);
+        }
     }
 }
