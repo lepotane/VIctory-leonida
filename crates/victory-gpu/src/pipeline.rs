@@ -757,6 +757,10 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(windows)]
 pub(crate) mod host;
+/// Pipelines from the loose pieces named by the console's two creation
+/// methods (table offsets 0x1c8 and 0x218), behind `VICTORY_PIPELINE_PIECES`.
+#[cfg(windows)]
+pub(crate) mod pieces;
 #[cfg(windows)]
 pub mod known;
 #[cfg(windows)]
