@@ -49,6 +49,15 @@ const ABOUT_PRELOAD: [&str; 3] = [
     "TAKES A WHILE: MAYBE A LONG TIME, DEPENDING ON HARDWARE.",
     "A LATER UPDATE OF THIS BUILD MAY NEED A NEW PRELOAD.",
 ];
+/// Frame generation that this run did not start with: it is made ready only at a start with it
+/// on (a start with it ready but off held some PCs at 14 fps, #515, #574), so turning it on takes
+/// a restart; a run started with it on changes it, or turns it off, live.
+const ABOUT_FRAMEGEN_RESTART: [&str; 3] = [
+    "RESTART REQUIRED TO ENABLE FRAME GENERATION: THIS RUN",
+    "STARTED WITHOUT IT. SAVE AND RESTART NOW TURNS IT ON.",
+    "AFTER THAT IT CHANGES, OR TURNS OFF, LIVE.",
+];
+const FRAMEGEN: &str = "VICTORY_MENU_FRAMEGEN";
 /// The note after the first Enter on it: the second one does it.
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
 /// The last line of the box: where this build comes from.
@@ -396,7 +405,15 @@ impl Menu {
             out.push(String::new());
         }
         out.push(String::new());
-        let about = if self.at == ITEMS.len() + PRELOAD { ABOUT_PRELOAD } else { [""; 3] };
+        let about = if self.at == ITEMS.len() + PRELOAD {
+            ABOUT_PRELOAD
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == FRAMEGEN && !live(i))
+            && !matches!(self.values[self.at].as_str(), "" | "0")
+        {
+            ABOUT_FRAMEGEN_RESTART
+        } else {
+            [""; 3]
+        };
         out.extend(about.iter().map(|l| (*l).to_owned()));
         out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
         out.push(REPO.to_owned());
@@ -414,6 +431,9 @@ impl Menu {
             self.apply_live(i);
         }
         self.note.clear();
+        if item.var == FRAMEGEN && !live(item) && !matches!(self.values[i].as_str(), "" | "0") {
+            "RESTART REQUIRED TO ENABLE FRAME GENERATION".clone_into(&mut self.note);
+        }
     }
 
     /// A setting the build reads at each use: changed in this run's environment at once.
@@ -723,5 +743,26 @@ mod tests {
         assert_eq!(menu.values[0], ITEMS[0].values[0].0);
         menu.change(0, -1);
         assert_eq!(menu.values[0], ITEMS[0].values[n - 1].0);
+    }
+
+    #[test]
+    fn framegen_on_in_a_run_started_without_it_requires_a_restart() {
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false };
+        menu.started = menu.values.clone();
+        for line in ABOUT_FRAMEGEN_RESTART {
+            assert!(line.len() <= COLUMNS as usize && line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
+        }
+        let fg = ITEMS.iter().position(|i| i.var == FRAMEGEN).expect("in the menu");
+        menu.at = fg;
+        menu.values[fg] = "0".to_owned();
+        menu.change(fg, 1);
+        assert_eq!(menu.values[fg], "2");
+        assert_eq!(menu.note, "RESTART REQUIRED TO ENABLE FRAME GENERATION");
+        let lines = menu.lines();
+        assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_FRAMEGEN_RESTART);
+        menu.change(fg, -1);
+        assert!(menu.note.is_empty());
+        let lines = menu.lines();
+        assert!(lines[lines.len() - 5..lines.len() - 2].iter().all(String::is_empty));
     }
 }
