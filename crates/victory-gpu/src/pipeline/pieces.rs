@@ -60,7 +60,6 @@ const MAX_STATE: usize = 0x400;
 /// Nothing the title passes as a piece lives in the first 64 KiB.
 const MIN_ADDRESS: u64 = 0x1_0000;
 const COMPUTE_METADATA_SIGNATURE: u32 = 0x403;
-const GRAPHICS_METADATA_SIGNATURE: u32 = 2;
 const PACKET_THREADS: usize = 0x0c;
 const PACKET_FLAGS: usize = 0x12;
 const PACKET_WAVE32: u16 = 1 << 4;
@@ -75,7 +74,6 @@ const FSPX_CODE_KIND: u32 = 6;
 const FSPX_METADATA_KIND: u32 = 7;
 const FSPX_RECORDS: usize = 0x18;
 const FSPX_RECORD: usize = 32;
-const PIECES_SIGNATURE: &[u8; 4] = b"VPP1";
 const STAGE_VERTEX: u8 = 1;
 const STAGE_PIXEL: u8 = 2;
 
@@ -288,9 +286,31 @@ fn compute_container(packet: &[u8], code: &[u8], metadata: &[u8]) -> Result<Vec<
     Ok(container(&[(FourCC::ACCC, &part)]))
 }
 
-/// The container of one graphics stage. The pieces are kept as the title has
-/// them, in a part of our own; the registers and the state are kept beside
-/// them for the stage's reader.
+/// Says once per reason what the registers of a packet that does not parse
+/// held. A reason names a field; the values say what a later change has to
+/// cover. Log only: nothing is kept.
+fn unparsed(why: Refusal, packet: &[u8], state: &[u8]) {
+    use std::sync::Mutex;
+    use victory_shader::native::pieces::Graphics;
+
+    static SEEN: Mutex<Vec<Refusal>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&why) {
+        seen.push(why);
+        tracing::warn!(
+            reason = why,
+            description = %Graphics::describe(packet, state),
+            "a graphics description from pieces is not understood (logged once for this reason)"
+        );
+    }
+}
+
+/// The container of one graphics stage. The packet and state are read into a
+/// part of ours that carries the stage's register values, and the stage's
+/// signatures are made from them: without those rows the translator has no
+/// position, parameter or render target to export to. The two pieces are
+/// copied into the room the builder left for them, then checked against each
+/// other before a pipeline is made.
 fn graphics_container(
     stage: u8,
     packet: &[u8],
@@ -298,20 +318,28 @@ fn graphics_container(
     code: &[u8],
     metadata: &[u8],
 ) -> Result<Vec<u8>, Refusal> {
-    if metadata.len() < 4 || u32_at(metadata, 0) != Some(GRAPHICS_METADATA_SIGNATURE) {
-        return Err("graphics metadata with an unexpected signature");
-    }
-    let mut part = Vec::with_capacity(0x20 + packet.len() + state.len() + code.len() + metadata.len());
-    part.extend_from_slice(PIECES_SIGNATURE);
-    part.extend_from_slice(&[stage, 0, 0, 0]);
-    for value in [code.len(), metadata.len(), packet.len(), state.len()] {
-        part.extend_from_slice(&(value as u32).to_le_bytes());
-    }
-    part.extend_from_slice(packet);
-    part.extend_from_slice(state);
-    part.extend_from_slice(code);
-    part.extend_from_slice(metadata);
-    Ok(container(&[(FourCC(*b"VPP1"), &part)]))
+    use victory_shader::native::pieces::{self, Graphics};
+
+    let g = Graphics::parse(packet, state, stage == STAGE_PIXEL)
+        .inspect_err(|why| unparsed(why, packet, state))?;
+    let mut draft = match stage {
+        STAGE_VERTEX => g.vertex(code.len(), metadata.len())?,
+        STAGE_PIXEL => g.pixel(code.len(), metadata.len())?,
+        _ => return Err("a graphics stage that is neither vertex nor pixel"),
+    };
+    draft.bytes[draft.code.clone()].copy_from_slice(code);
+    draft.bytes[draft.metadata.clone()].copy_from_slice(metadata);
+    let c = victory_shader::Container::parse(&draft.bytes)
+        .map_err(|_| "pieces that do not parse as a container")?;
+    let part = c
+        .part(FourCC(*b"VPP1"))
+        .ok_or("a container without its piece part")?;
+    pieces::check(part.data).map_err(|e| match e {
+        victory_shader::ShaderError::Malformed(why) => why,
+        victory_shader::ShaderError::Unsupported { what, .. } => what,
+        _ => "pieces that do not parse",
+    })?;
+    Ok(draft.bytes)
 }
 
 /// Device method 0x218: a compute pipeline from the pieces `desc` names, or
@@ -615,38 +643,66 @@ mod tests {
         );
     }
 
-    #[test]
-    fn graphics_container_keeps_the_stage_and_pieces() {
-        let code = [0x33u8; 16];
-        let mut meta = [0u8; 16];
-        put32(&mut meta, 0, GRAPHICS_METADATA_SIGNATURE);
-        let container = graphics_container(
-            STAGE_VERTEX,
-            &[0x44u8; 0x40],
-            &[0x55u8; 0x20],
-            &code,
-            &meta,
-        )
-        .unwrap();
-        let parsed = victory_shader::Container::parse(&container).unwrap();
-        let part = parsed.part(FourCC(*b"VPP1")).unwrap().data;
-        assert_eq!(&part[..4], PIECES_SIGNATURE);
-        assert_eq!(part[4], STAGE_VERTEX);
-        assert_eq!(u32_at(part, 8), Some(code.len() as u32));
-        assert_eq!(u32_at(part, 12), Some(meta.len() as u32));
-        assert_eq!(u32_at(part, 16), Some(0x40));
-        assert_eq!(u32_at(part, 20), Some(0x20));
+    /// A packet with one parameter export and no input controls.
+    fn graphics_packet(pixel: bool) -> Vec<u8> {
+        let second = 0x38 + 12;
+        let mut p = vec![0u8; 0x138 + second];
+        put16(&mut p, 0x28, 0x11c);
+        put16(&mut p, 0x2a, second as u16);
+        put32(&mut p, 0x38, 1);
+        put32(&mut p, 0x3c, 8 << 1);
+        put32(&mut p, 0x84, 0);
+        put32(&mut p, 0x90, 4);
+        if pixel {
+            put32(&mut p, 0x4c, 1);
+            put32(&mut p, 0x50, 8 << 1);
+        }
+        p
+    }
+
+    /// A state piece with an empty input layout.
+    fn state_piece() -> Vec<u8> {
+        let mut s = vec![0u8; 0x50];
+        put32(&mut s, 0x1c, u32::MAX);
+        put32(&mut s, 0x28, 1);
+        put32(&mut s, 0x38, 4);
+        s[0x26] = 3;
+        s
     }
 
     #[test]
-    fn graphics_metadata_signature_is_checked() {
-        let mut meta = [0u8; 16];
-        put32(&mut meta, 0, GRAPHICS_METADATA_SIGNATURE);
-        assert!(graphics_container(STAGE_PIXEL, &[0u8; 8], &[0u8; 8], &[0u8; 8], &meta).is_ok());
+    fn graphics_container_keeps_the_stage_and_pieces() {
+        let code = [0x33u8; 64];
+        let mut meta = vec![0u8; 0x10 + 32];
+        put32(&mut meta, 0, 2); // the graphics metadata tag
+        put32(&mut meta, 8, (code.len() / 4 - 10) as u32);
+        meta[0x10] = 0x43; // the hash record ends the stream
+        let packet = graphics_packet(false);
+        let state = state_piece();
+        let container = graphics_container(STAGE_VERTEX, &packet, &state, &code, &meta).unwrap();
+        let parsed = victory_shader::Container::parse(&container).unwrap();
+        let part = parsed.part(FourCC(*b"VPP1")).unwrap().data;
+        assert_eq!(&part[..4], victory_shader::native::pieces::MAGIC);
+        assert_eq!(part[4], STAGE_VERTEX);
+        assert_eq!(u32_at(part, 8), Some(8));
+        assert_eq!(u32_at(part, 0x20), Some(0));
+        assert_eq!(u32_at(part, 0x24), Some(code.len() as u32));
+        assert_eq!(u32_at(part, 0x28), Some(meta.len() as u32));
+        assert!(parsed.part(FourCC(*b"ISG1")).is_some());
+        assert!(parsed.part(FourCC(*b"OSG1")).is_some());
+    }
+
+    #[test]
+    fn graphics_metadata_is_checked() {
+        let code = [0u8; 64];
+        let mut meta = vec![0u8; 0x10 + 32];
+        put32(&mut meta, 0, 2); // the graphics metadata tag
+        put32(&mut meta, 8, (code.len() / 4 - 10) as u32);
+        meta[0x10] = 0x43;
+        let packet = graphics_packet(true);
+        let state = state_piece();
+        assert!(graphics_container(STAGE_PIXEL, &packet, &state, &code, &meta).is_ok());
         put32(&mut meta, 0, 0x403);
-        assert_eq!(
-            graphics_container(STAGE_PIXEL, &[0u8; 8], &[0u8; 8], &[0u8; 8], &meta),
-            Err("graphics metadata with an unexpected signature")
-        );
+        assert!(graphics_container(STAGE_PIXEL, &packet, &state, &code, &meta).is_err());
     }
 }

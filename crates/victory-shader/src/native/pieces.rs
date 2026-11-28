@@ -31,8 +31,10 @@
 //! Reading a part is opt-in: `VICTORY_PIPELINE_PIECES=1`, read once. With the
 //! switch off, no part of this module is reached by `native_programs`.
 
+use std::ops::Range;
+
 use crate::ShaderError::{self, Malformed};
-use crate::dxbc::{u16_at as dxbc_u16, u32_at};
+use crate::dxbc::{FourCC, u16_at as dxbc_u16, u32_at};
 use crate::native::{
     self, COMPUTE_PIECES, ComputeIo, HwStage, NativeProgram, PIXEL_PIECES, PsInput, RootParam,
     RootType, StageIo, Usage, VERTEX_BUFFERS, VsFetch, VsOutput,
@@ -646,6 +648,51 @@ impl Graphics {
         })
     }
 
+    /// The registers that were judged, as `name=value` for a log line. No
+    /// value is kept: this says what a later change would have to cover.
+    pub fn describe(packet: &[u8], state: &[u8]) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        let mut note = |name: &str, at: usize, from: &[u8]| {
+            match u32_at(from, at) {
+                Ok(v) => write!(out, "{name}={v:#x} "),
+                Err(_) => write!(out, "{name}=none "),
+            }
+            .ok();
+        };
+        for (name, at) in [
+            ("SPI_PS_IN_CONTROL", G_PS_IN_CONTROL),
+            ("SPI_PS_INPUT_ADDR", G_PS_INPUT_ADDR),
+            ("DB_SHADER_CONTROL", G_DB_SHADER_CONTROL),
+            ("SPI_SHADER_Z_FORMAT", G_Z_FORMAT),
+            ("SPI_SHADER_COL_FORMAT", G_COL_FORMAT),
+            ("CB_COLOR_CONTROL", G_CB_COLOR_CONTROL),
+            ("SPI_VS_OUT_CONFIG", G_VS_OUT_CONFIG),
+            ("SPI_SHADER_POS_FORMAT", G_POS_FORMAT),
+            ("PA_CL_VS_OUT_CNTL", G_VS_OUT_CNTL),
+            ("+0xac", G_DEPTH_BIAS),
+            ("+0xb0", G_DEPTH_BIAS + 4),
+            ("+0xb4", G_DEPTH_BIAS + 8),
+            ("+0xc8", G_UNKNOWN),
+        ] {
+            note(name, at, packet);
+        }
+        let count = (u32_at(packet, G_PS_IN_CONTROL).unwrap_or(0) & 0x3f).min(8) as usize;
+        for k in 0..count {
+            note(&format!("SPI_PS_INPUT_CNTL_{k}"), G_INPUT_CNTL + 4 * k, packet);
+        }
+        let byte = |at: usize| state.get(at).map_or_else(|| "none".into(), |b| b.to_string());
+        write!(
+            out,
+            "depth_format={} targets={} formats={:?}",
+            byte(S_DEPTH),
+            byte(S_COUNT),
+            state.get(S_TARGETS..S_TARGETS + 8).unwrap_or(&[])
+        )
+        .ok();
+        out
+    }
+
     /// Whether the description has a pixel stage.
     pub fn has_pixel(&self) -> bool {
         self.pixel.is_some()
@@ -712,6 +759,284 @@ impl Graphics {
                 p.controls.len() as u32,
             ],
         })
+    }
+
+    /// The container of the vertex program, with room for its two pieces.
+    /// Parameters travel as `TEXCOORD<n>`; the position follows them and the
+    /// clip distances follow the position, four to a row.
+    pub fn vertex(&self, code: usize, metadata: usize) -> Result<Draft, Refusal> {
+        sizes(code, metadata)?;
+        let extra = self.vertex_extra();
+        let inputs: Vec<Row> = self
+            .elements
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let (_, channels) = element_shape(e.format)?;
+                Some(Row {
+                    name: &e.name,
+                    index: 0,
+                    system: 0,
+                    component: 3,
+                    register: i as u32,
+                    mask: (1 << channels) - 1,
+                })
+            })
+            .collect();
+        let mut outputs: Vec<Row> = (0..self.params)
+            .map(|p| Row {
+                name: "TEXCOORD",
+                index: p,
+                system: 0,
+                // A flat parameter travels as an integer so the bits the
+                // vertex program exported arrive unchanged.
+                component: if self.flat() >> p & 1 != 0 { 1 } else { 3 },
+                register: p,
+                mask: 0xf,
+            })
+            .collect();
+        outputs.push(Row {
+            name: "SV_Position",
+            index: 0,
+            system: 1,
+            component: 3,
+            register: self.params,
+            mask: 0xf,
+        });
+        for v in 0..u32::from(self.clips).div_ceil(4) {
+            let left = u32::from(self.clips) - 4 * v;
+            outputs.push(Row {
+                name: "SV_ClipDistance",
+                index: v,
+                system: 2,
+                component: 3,
+                register: self.params + 1 + v,
+                mask: ((1u32 << left.min(4)) - 1) as u8,
+            });
+        }
+        Ok(draft(
+            &self.vertex_head(),
+            &extra,
+            code,
+            metadata,
+            Some([&inputs, &outputs]),
+        ))
+    }
+
+    /// The container of the pixel program, with room for its two pieces.
+    /// System inputs the packet enables get rows beside the parameters, and
+    /// each render target's export gets a row of its own type.
+    pub fn pixel(&self, code: usize, metadata: usize) -> Result<Draft, Refusal> {
+        let p = self.pixel.as_ref().ok_or("a pixel stage whose packet has none")?;
+        sizes(code, metadata)?;
+        let mut read: Vec<u32> = p
+            .controls
+            .iter()
+            .filter(|&&c| c & 0x3f != CONSTANT_OFFSET)
+            .map(|c| c & 0x1f)
+            .collect();
+        read.sort_unstable();
+        read.dedup();
+        let mut inputs: Vec<Row> = read
+            .into_iter()
+            .map(|p| Row {
+                name: "TEXCOORD",
+                index: p,
+                system: 0,
+                component: if self.flat() >> p & 1 != 0 { 1 } else { 3 },
+                register: p,
+                mask: 0xf,
+            })
+            .collect();
+        // Bit 15 is the fixed-point position, made from the position's x and
+        // y, so it brings the position row as well.
+        if p.input_addr & 0x8f00 != 0 {
+            inputs.push(Row {
+                name: "SV_Position",
+                index: 0,
+                system: 1,
+                component: 3,
+                register: self.params,
+                mask: 0xf,
+            });
+        }
+        if p.input_addr & 0x1000 != 0 {
+            inputs.push(Row {
+                name: "SV_IsFrontFace",
+                index: 0,
+                system: 9,
+                component: 1,
+                register: self.params + 1,
+                mask: 1,
+            });
+        }
+        let mut outputs = Vec::new();
+        for n in 0..8usize {
+            let kind = if n < usize::from(self.targets) {
+                target_kind(self.target_formats[n])
+            } else {
+                TargetKind::Float
+            };
+            let component = match (p.col_format >> (4 * n) & 0xf, kind) {
+                (0, _) => continue,
+                (4, _) => 6,
+                (7, _) => 4,
+                (8, _) => 5,
+                (_, TargetKind::Float) => 3,
+                (_, TargetKind::Uint) => 1,
+                (_, TargetKind::Sint) => 2,
+            };
+            outputs.push(Row {
+                name: "SV_Target",
+                index: n as u32,
+                system: 64,
+                component,
+                register: n as u32,
+                mask: 0xf,
+            });
+        }
+        if p.db_shader_control & 1 != 0 {
+            let system = match p.db_shader_control >> 13 & 3 {
+                1 => 68,
+                2 => 67,
+                _ => 65,
+            };
+            outputs.push(Row {
+                name: "SV_Depth",
+                index: 0,
+                system,
+                component: 3,
+                register: u32::MAX,
+                mask: 1,
+            });
+        }
+        Ok(draft(
+            &self.pixel_head()?,
+            &self.pixel_extra(),
+            code,
+            metadata,
+            Some([&inputs, &outputs]),
+        ))
+    }
+}
+
+/// A stage's container, whole but for the code and metadata the caller reads
+/// into `bytes[code]` and `bytes[metadata]`. [`check`] then says whether the
+/// two pieces agree.
+#[derive(Debug)]
+pub struct Draft {
+    pub bytes: Vec<u8>,
+    pub code: Range<usize>,
+    pub metadata: Range<usize>,
+}
+
+/// One row of an `ISG1` or `OSG1` part. The pieces name no semantics, so a
+/// parameter is `TEXCOORD<n>` on both sides and the system rows come from the
+/// packet's export registers.
+struct Row<'a> {
+    name: &'a str,
+    index: u32,
+    /// `D3D_NAME` (1 position, 2 clip distance, 9 front face, 64 target,
+    /// 65 depth, 67/68 conservative depth).
+    system: u32,
+    /// `D3D_REGISTER_COMPONENT_TYPE` (1 uint, 2 sint, 3 float).
+    component: u32,
+    register: u32,
+    mask: u8,
+}
+
+/// `ISG1`/`OSG1`: a count, the rows' offset, 32-byte rows, then the names.
+fn signature(rows: &[Row]) -> Vec<u8> {
+    let mut names = 8 + 32 * rows.len();
+    let mut out = Vec::with_capacity(names + rows.iter().map(|r| r.name.len() + 1).sum::<usize>());
+    out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+    out.extend_from_slice(&8u32.to_le_bytes());
+    for r in rows {
+        for v in [0, names as u32, r.index, r.system, r.component, r.register] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&[r.mask, 0, 0, 0]);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        names += r.name.len() + 1;
+    }
+    for r in rows {
+        out.extend_from_slice(r.name.as_bytes());
+        out.push(0);
+    }
+    out
+}
+
+/// Whether two lengths can be a code piece and a metadata piece.
+fn sizes(code: usize, metadata: usize) -> Result<(), Refusal> {
+    if code == 0 || !code.is_multiple_of(4) || code > MAX_CODE {
+        return Err("a code piece that is empty, not whole dwords or implausibly long");
+    }
+    if metadata < GRAPHICS_METADATA.1 + RECORD
+        || metadata > MAX_METADATA
+        || !(metadata - GRAPHICS_METADATA.1).is_multiple_of(RECORD)
+    {
+        return Err("a metadata piece that is not a header and whole records");
+    }
+    Ok(())
+}
+
+/// The container of a stage: a part of ours with `head` and `extra` written
+/// and room for the two pieces, then the stages' signatures. The reader of
+/// the part derives the same register values from either layout.
+fn draft(
+    head: &Head,
+    extra: &[u8],
+    code: usize,
+    metadata: usize,
+    signatures: Option<[&[Row]; 2]>,
+) -> Draft {
+    let sigs = signatures.map(|[i, o]| [signature(i), signature(o)]);
+    let part = HEAD_FULL + extra.len() + code + metadata;
+    let mut parts = vec![(FourCC(*b"VPP1"), part)];
+    if let Some([i, o]) = &sigs {
+        parts.push((FourCC(*b"ISG1"), i.len()));
+        parts.push((FourCC(*b"OSG1"), o.len()));
+    }
+    let table = 0x20 + 4 * parts.len();
+    let total = table + parts.iter().map(|(_, n)| 8 + n).sum::<usize>();
+    let mut bytes = vec![0u8; total];
+    bytes[..4].copy_from_slice(b"DXBC");
+    // (the digest stays zero: it names no shader anyone listed)
+    bytes[0x14..0x16].copy_from_slice(&1u16.to_le_bytes());
+    bytes[0x18..0x1c].copy_from_slice(&(total as u32).to_le_bytes());
+    bytes[0x1c..0x20].copy_from_slice(&(parts.len() as u32).to_le_bytes());
+    let mut at = table;
+    let mut data = Vec::with_capacity(parts.len());
+    for (i, (fourcc, n)) in parts.iter().enumerate() {
+        bytes[0x20 + 4 * i..0x24 + 4 * i].copy_from_slice(&(at as u32).to_le_bytes());
+        bytes[at..at + 4].copy_from_slice(&fourcc.0);
+        bytes[at + 4..at + 8].copy_from_slice(&(*n as u32).to_le_bytes());
+        data.push(at + 8);
+        at += 8 + n;
+    }
+    let p = data[0];
+    bytes[p..p + 4].copy_from_slice(MAGIC);
+    bytes[p + 4] = head.stage;
+    bytes[p + 5] = head.flags;
+    bytes[p + 6..p + 8].copy_from_slice(&head.vgprs.to_le_bytes());
+    bytes[p + 8..p + 12].copy_from_slice(&head.user_sgprs.to_le_bytes());
+    for (i, w) in head.words.iter().enumerate() {
+        bytes[p + 12 + 4 * i..p + 16 + 4 * i].copy_from_slice(&w.to_le_bytes());
+    }
+    for (i, n) in [extra.len(), code, metadata, 0].into_iter().enumerate() {
+        bytes[p + 0x20 + 4 * i..p + 0x24 + 4 * i].copy_from_slice(&(n as u32).to_le_bytes());
+    }
+    let code_at = p + HEAD_FULL + extra.len();
+    bytes[p + HEAD_FULL..code_at].copy_from_slice(extra);
+    if let Some(sigs) = &sigs {
+        for (sig, &at) in sigs.iter().zip(&data[1..]) {
+            bytes[at..at + sig.len()].copy_from_slice(sig);
+        }
+    }
+    Draft {
+        bytes,
+        code: code_at..code_at + code,
+        metadata: code_at + code..code_at + code + metadata,
     }
 }
 
@@ -1411,6 +1736,106 @@ mod tests {
         put(&mut packet, G_PS_INPUT_ADDR, 0x8080);
         let g = Graphics::parse(&packet, &state_piece(&[]), true).unwrap();
         assert_eq!(g.pixel_head().unwrap().words[0], 0x8080);
+    }
+
+    /// A vertex part's container carries the signature the translator needs:
+    /// a row for each parameter, the position after them, and the clip
+    /// distances after that.
+    #[test]
+    fn a_vertex_container_has_the_export_rows() {
+        let mut packet = graphics_packet(false, 2, &[]);
+        put(&mut packet, G_POS_FORMAT, 0x44);
+        put(&mut packet, G_VS_OUT_CNTL, 1 | 1 << 22);
+        let g = Graphics::parse(&packet, &state_piece(&elements()), false).unwrap();
+        let c = code(11);
+        let meta = metadata(GRAPHICS_METADATA, c.len(), &[hash()]);
+        let d = g.vertex(c.len(), meta.len()).unwrap();
+        let container = crate::Container::parse(&d.bytes).unwrap();
+        let os = crate::emit::signature(container.part(FourCC(*b"OSG1")).unwrap().data).unwrap();
+        assert_eq!(os.len(), 4); // two parameters, position, one clip distance
+        assert_eq!((os[0].kind, os[0].row), (0, Some(0)));
+        assert_eq!((os[1].kind, os[1].row), (0, Some(1)));
+        assert_eq!((os[2].kind, os[2].row), (3, Some(2)));
+        assert_eq!((os[3].kind, os[3].row), (6, Some(3)));
+        let ins = crate::emit::signature(container.part(FourCC(*b"ISG1")).unwrap().data).unwrap();
+        assert_eq!(ins.len(), 1);
+        assert_eq!((ins[0].row, ins[0].cols), (Some(0), 1));
+    }
+
+    /// The ordinary translation path with the pieces reader called directly:
+    /// the live one gates the reader behind an environment switch, which a
+    /// unit test must not depend on.
+    fn translate_pieces(bytes: &[u8]) -> Result<crate::emit::HostShader, ShaderError> {
+        let c = crate::Container::parse(bytes)?;
+        let part = c
+            .part(FourCC(*b"VPP1"))
+            .ok_or(Malformed("a container without a piece part"))?;
+        let native = program(part.data)?;
+        let p = crate::spill::build(&native)?;
+        let st = crate::structure::structure(&p);
+        let res = crate::resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+        let io = crate::io::raise(&p, &native)?;
+        let st = st?;
+        crate::emit::emit(&c, &native, &p, &st, &io, &res)
+    }
+
+    /// A program made from pieces translates through the ordinary path when
+    /// its container carries the rows its exports name.
+    #[test]
+    fn a_vertex_program_from_pieces_translates() {
+        let g = Graphics::parse(
+            &graphics_packet(false, 1, &[]),
+            &state_piece(&[]),
+            false,
+        )
+        .unwrap();
+        let words = [
+            0xF800_1A0Fu32, // exp param0, v4, v5, v6, v7 done vm
+            0x0706_0504,
+            0xF800_08CF, // exp pos0, v4, v5, v6, v7 done
+            0x0706_0504,
+            END,
+        ];
+        let mut c = vec![0u8; 44];
+        for (i, w) in words.iter().enumerate() {
+            put(&mut c, 4 * i, *w);
+        }
+        let meta = metadata(GRAPHICS_METADATA, c.len(), &[hash()]);
+        let mut d = g.vertex(c.len(), meta.len()).unwrap();
+        d.bytes[d.code.clone()].copy_from_slice(&c);
+        d.bytes[d.metadata.clone()].copy_from_slice(&meta);
+        let shader = translate_pieces(&d.bytes).unwrap();
+        assert_eq!(shader.stage, HwStage::Vs);
+        let container = crate::Container::parse(&shader.dxil).unwrap();
+        assert!(container.part(FourCC(*b"DXIL")).is_some());
+        #[cfg(windows)]
+        if let Ok(mut validator) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            let mut dxil = shader.dxil.clone();
+            validator
+                .validate(&mut dxil)
+                .expect("a vertex program made from pieces validates");
+        }
+    }
+
+    /// The system inputs a pixel packet enables get rows beside the
+    /// parameters, including the fixed-point position and the front face.
+    #[test]
+    fn a_pixel_container_has_the_system_input_rows() {
+        let mut packet = graphics_packet(true, 1, &[(0, false)]);
+        put(&mut packet, G_PS_INPUT_ADDR, 0x9080);
+        let g = Graphics::parse(&packet, &state_piece(&[]), true).unwrap();
+        let c = code(11);
+        let meta = metadata(GRAPHICS_METADATA, c.len(), &[hash()]);
+        let d = g.pixel(c.len(), meta.len()).unwrap();
+        let container = crate::Container::parse(&d.bytes).unwrap();
+        let ins = crate::emit::signature(container.part(FourCC(*b"ISG1")).unwrap().data).unwrap();
+        assert_eq!(ins.len(), 3);
+        assert_eq!(ins[0].kind, 0);
+        assert_eq!(ins[1].kind, 3); // position, from bit 15 and bits 8-11
+        assert_eq!(ins[2].kind, 13); // front face
+        assert_eq!(ins[2].row, Some(2));
     }
 
     #[test]
