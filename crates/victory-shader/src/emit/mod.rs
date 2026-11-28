@@ -125,11 +125,122 @@ pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
 
+/// Native inline-rayquery lifting of the console's BVH traversal loops
+/// (`VICTORY_DXR=1`, off by default). Part of the translation: the shader
+/// cache keys on it. The lift is per-lane, so a 32-lane host wave needs no
+/// ballot, lane-mask or `WaveSize(64)` assumption.
+pub fn native_rt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_DXR")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            == Some("1")
+    })
+}
+
+/// Whether in-loop any-hit sub-CFGs are kept and lowered inside
+/// `RayQuery::Proceed()` (`VICTORY_DXR=1` enables them; set
+/// `VICTORY_DXR_ANYHIT=0` to lift only opaque traversal).
+pub fn native_rt_anyhit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_DXR_ANYHIT").is_none_or(|v| v != "0")
+    })
+}
+
+/// Whether eligible closest-hit any-hit loops run the opaque
+/// (`CULL_NON_OPAQUE`) pre-shrink before the non-opaque pass
+/// (`VICTORY_DXR_NO_DUP_OPAQUE=1` disables it; on by default).
+pub fn native_rt_two_pass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_DXR_NO_DUP_OPAQUE").is_none_or(|v| v != "1")
+    })
+}
+
+/// A substring filter over the container digest (`VICTORY_DXR_FILTER`);
+/// unset or empty selects every program.
+pub fn native_rt_matches(hash_hex: &str) -> bool {
+    static FILTER: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let needles = FILTER.get_or_init(|| {
+        std::env::var("VICTORY_DXR_FILTER")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    if needles.is_empty() {
+        return true;
+    }
+    let hay = hash_hex.to_ascii_lowercase();
+    needles.iter().any(|n| hay.contains(n.as_str()))
+}
+
+thread_local! {
+    static CURRENT_NATIVE_RT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn native_rt_active() -> bool {
+    CURRENT_NATIVE_RT.with(std::cell::Cell::get)
+}
+
+fn with_native_rt_active<T>(active: bool, f: impl FnOnce() -> T) -> T {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CURRENT_NATIVE_RT.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = CURRENT_NATIVE_RT.with(|cell| cell.replace(active));
+    let _guard = Guard(prev);
+    f()
+}
+
+fn native_rt_selected(digest: &[u8; 16]) -> bool {
+    if !native_rt() {
+        return false;
+    }
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(32);
+    for &b in digest {
+        let _ = write!(hex, "{b:02x}");
+    }
+    native_rt_matches(&hex)
+}
+
+static DXR_TRACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DXR_LIFTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DXR_TWO_PASS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn note_dxr_trace() {
+    DXR_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn note_dxr_result(lifted: u32, two_pass: u32) {
+    // One count per translated program: a shader with several traversal loops
+    // is still one lifted shader out of the trace programs seen above.
+    if lifted > 0 {
+        DXR_LIFTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    if two_pass > 0 {
+        DXR_TWO_PASS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Counter snapshot of the optional inline-query mode: trace programs seen,
-/// lifted, lifted with the opaque pre-shrink, and left on software, in order.
+/// loops lifted, lifted with the opaque pre-shrink, and programs left on
+/// software, in order.
 pub fn dxr_counters() -> [u64; 4] {
-    let c = rayquery_lift::dxr_counts();
-    [c.trace, c.lifted, c.two_pass, c.fallback]
+    let trace = DXR_TRACE.load(std::sync::atomic::Ordering::Relaxed);
+    let lifted = DXR_LIFTED.load(std::sync::atomic::Ordering::Relaxed);
+    let two_pass = DXR_TWO_PASS.load(std::sync::atomic::Ordering::Relaxed);
+    [trace, lifted, two_pass, trace.saturating_sub(lifted.min(trace))]
 }
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -1086,15 +1197,16 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    // With the mode off, the software lowering below is the only path and is
-    // byte-for-byte the old translation. With it on, a trace program is
-    // counted and offered to the strict recogniser; a refusal leaves it on
-    // the software path rather than emitting a partial query.
-    if rayquery_lift::dxr_mode().enabled && lower::is_trace_program(p) {
-        rayquery_lift::note_trace();
-        let _ = lower::recognize_dxr_trace(&parts);
+    // With the mode off, no loop analysis runs and the software lowering below
+    // is byte-for-byte the old translation. With it on, verified XDXR
+    // traversal loops are lifted to per-lane `RayQuery` intrinsics; a loop the
+    // analyser cannot prove stays on the software path.
+    let selected = native_rt_selected(&c.digest);
+    if selected && lower::is_trace_program(p) {
+        note_dxr_trace();
     }
-    let l = lower::lower(&parts)?;
+    let l = with_native_rt_active(selected, || lower::lower(&parts))?;
+    note_dxr_result(l.ray_lifted, l.ray_two_pass);
     let counted = match early {
         EarlyDepth::NotAsked => None,
         EarlyDepth::Given => Some(0),
