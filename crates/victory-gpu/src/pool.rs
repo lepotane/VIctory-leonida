@@ -544,6 +544,7 @@ impl<B: Clone> Pool<B> {
         }
     }
 
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
