@@ -42,4 +42,4 @@ This tag marks one verified snapshot. Later changes are added in separate commit
 
 Unofficial and fan-made. No affiliation with the console manufacturer or the title publisher. No copyrighted files are hosted, linked or distributed.
 
-README translations: [Turkish](README.tr.md) - [Chinese](README.zh.md) - [Russian](README.ru.md).
+README translations: [Turkish](https://github.com/lepotane/VIctory-leonida/blob/main/docs/README.tr.md) - [Chinese](https://github.com/lepotane/VIctory-leonida/blob/main/docs/README.zh.md) - [Russian](https://github.com/lepotane/VIctory-leonida/blob/main/docs/README.ru.md).
