@@ -15,7 +15,7 @@
 >
 > | 🧱 Crate | 🧪 Birim testi | ✅ Canlı kapı | 📐 Translate (W32) | 🔗 Linked shader | 🛡️ Asset policy |
 > |:---:|:---:|:---:|:---:|:---:|:---:|
-> | **9 + CLI + xtask** | `353/0` · `498/0` · `183/0` | **10/10** | `26177/26177` | **71/71** | `policy=0` · 301 dosya |
+> | **9 + CLI + xtask** | `354/0` · `505/0` · `183/0` | **10/10** | `26177/26177` | **71/71** | `policy=0` · 301 dosya |
 >
 > **312 sn kesintisiz oynanış · 15.3 FPS medyan · 65.5 ms medyan kare · 745.8 ms p99 · 0 aygıt hatası.**
 
@@ -97,7 +97,7 @@ cargo build --release --locked -p victory
 cargo xtask install-hooks        # pre-commit: cargo xtask policy --staged
 ```
 
-> ⏳ İlk derleme uzun sürer; çoğu zaman CPU ve shader çalışmasıdır. `cargo xtask policy` dosyaları allowlist'e göre denetler: kayıtlı kapıda **301 dosya, 0 ihlal**.
+> ⏳ İlk derleme uzun sürer; çoğu zaman CPU ve shader çalışmasıdır. `cargo xtask policy` dosyaları allowlist'e göre denetler: kayıtlı kapıda **305 dosya, 0 ihlal**.
 
 ### 🚀 Yapılandırma ve çalıştırma
 
@@ -144,8 +144,9 @@ cargo xtask policy
 | `translate --validate` (W64) | CS `2761/2763` (bilinen 2 TGSM sınırı), MS `8694/8765` |
 | `translate --linked` | aşırı boyutlu **71/71** mesh programı, pixel shader ile 32768 bayt içinde geçerli |
 | DXR durumu | `DXR-STATE 86 trace / 52 lifted / 8 pre-shrink / 34 software`; varsayılan açık değil |
-| Birim testleri (son tur) | shader `353/0`, gpu `498/0` (6 yeni test), hle `183/0` |
-| Asset policy | `301 files ok`, `policy=0` |
+| `translate --validate` (`VICTORY_PORT_CBV=1` açık) | W32 ile aynı sayaçlar (`26177/26177`, CS `2763/2763`); shader regresyonu yok |
+| Birim testleri (son tur) | shader `354/0`, gpu `505/0` (7 yeni test), hle `183/0` |
+| Asset policy | `305 files ok`, `policy=0` |
 | Canlı kapılar | 10/10 kapı `EXITCODE=0` |
 
 > 📐 **Ölçüm tanımı:** bağımsız `translate --validate` sayacı tasarım gereği `8694/8765` kalır; 71 program yalnızca pixel shader ile bağlandığında doğrulanır. Keyfi eşleştirme spekülatif olacağından yapılmamıştır. Bkz. [VALIDATION.md](VALIDATION.md).
@@ -156,7 +157,7 @@ cargo xtask policy
 
 Yeni bir optimizasyon, aynı donanım ve aynı sahne penceresinde alternatif A/B koşularıyla medyan ve p99'da tutarlı iyileşme gösterdiğinde varsayılana alınır. Medyan kanıtı olmayan, yalnızca p99'u iyileştiren veya farklı donanım sınıfında doğrulanmamış değişiklik `VICTORY_*` anahtarında kalır. Donanım sınıfı belirlenemediğinde muhafazakâr yol seçilir; 8 GB VRAM ve AMD yolları bu oturumda ölçülmediği için varsayılanlar değişmedi.
 
-🟢 `VICTORY_TEXTURE_MAX_SIZE` · 🟢 `VICTORY_BVH_INPUT_SKIP` · 🟢 `VICTORY_ASK_RESERVATION` · 🟢 `VICTORY_BURY_ASIDE` · 🟢 `VICTORY_LAND_ASIDE` · 🟢 `VICTORY_PORT_GUARD` · 🟢 `VICTORY_PORT_JOURNAL` · 🟢 `VICTORY_TEXTURE_ROOM_EXACT` · 🟢 `VICTORY_ARENA_LINE` · 🟢 `VICTORY_ARENA_BUDGET` · 🟢 `VICTORY_PRESSURE_CARD_PERCENT` · 🟢 `VICTORY_ALIAS_RT` · 🟢 `VICTORY_READBACK_POOL` · 🔴 `VICTORY_DXR` (varsayılan kapalı)
+🟢 `VICTORY_TEXTURE_MAX_SIZE` · 🟢 `VICTORY_BVH_INPUT_SKIP` · 🟢 `VICTORY_ASK_RESERVATION` · 🟢 `VICTORY_BURY_ASIDE` · 🟢 `VICTORY_LAND_ASIDE` · 🟢 `VICTORY_PORT_GUARD` · 🟢 `VICTORY_PORT_JOURNAL` · 🟢 `VICTORY_TEXTURE_ROOM_EXACT` · 🟢 `VICTORY_ARENA_LINE` · 🟢 `VICTORY_ARENA_BUDGET` · 🟢 `VICTORY_PRESSURE_CARD_PERCENT` · 🟢 `VICTORY_ALIAS_RT` · 🟢 `VICTORY_READBACK_POOL` · 🟢 `VICTORY_BAR_SMART_MB` · 🟢 `VICTORY_PORT_CBV` · 🔴 `VICTORY_DXR` (varsayılan kapalı)
 
 📄 Tam liste, varsayılanlar ve gerekçeler: [SWITCHES.md](SWITCHES.md).
 
@@ -185,6 +186,8 @@ Yeni bir optimizasyon, aynı donanım ve aynı sahne penceresinde alternatif A/B
 | Dalga 13B düzeltilmiş temel | `186.3 sn` / `128 sn` | `13.0` | `77.8` | `1316.0` | `BURY_ASIDE`+`LAND_ASIDE` ile p99 `276.3 ms` |
 | Dalga 13B simüle 8 GB | `121.3 sn` / `72 sn` | `20.5` | `48.9` | `200.5` | **Farklı görev penceresi**, karşılaştırılamaz |
 | **Dalga 13B-2** (`ALIAS_RT` / `READBACK_POOL`, opt-in) | `~187 sn` / `135-141 sn` | `19.4 → 19.6 / 19.4` | `51.5 → 51.0 / 51.6` | `1318.6 → 279.0 / 381.2` | A → B (alias) / C (alias+havuz+aside); 300 aliased RT / 388 MB kazanç, 5707 readback reuse; 0 hata |
+| **Dalga 13B-3** (`BAR_SMART_MB` / `PORT_CBV`, opt-in) | `~187 sn` / `135-141 sn` | `20.1 → 20.0 / 19.3 / 20.1` | `49.7 → 50.0 / 51.7 / 50.2` | `1523.6 → 318.0 / 338.3 / 477.9` | A → B (ReBAR) / C (port 5) / D (stacked); ısı kaynaklı taşıma ve yerinde CBV bu sahnede tetiklenmedi, kanıtlı kazanç yok; 0 hata |
+| Dalga 13B-3 tekrar temel (A2) | `186.4 sn` / `138 sn` | `18.5` | `55.7` | `931.0` | Aynı ikili, anahtarlar kapalı; `18.5-20.1 FPS` temel dağılımı B/C farklarını gürültü seviyesinde bırakıyor |
 
 > 💾 **VRAM notu:** loglardaki `78,786 MB` ve `107,776 MB` kümülatif yükleme sayaçlarıdır, anlık VRAM kullanımı değildir. Bütçe `15339 MB`, 16 GB kartta anlık tepe `15280 MB`. Uyarılar: [VALIDATION.md](VALIDATION.md).
 
@@ -197,6 +200,7 @@ Yeni bir optimizasyon, aynı donanım ve aynı sahne penceresinde alternatif A/B
 - 🟠 Wave64 `CS 2761/2763` (2 TGSM sınırı) ve bağımsız MS `8694/8765` bilinen sayaçlardır; 71 program yalnızca linked doğrulamayla geçerlidir.
 - 🟠 Yükleme anlarında p99 yüksek kalabilir (`745.8 ms` soak, `1316 ms` 13B temeli).
 - 🟡 8 GB VRAM ve AMD yolları doğrulanmadı; ilgili anahtarlar kapalı.
+- 🟡 13B-3 opt-in'leri varsayılan değil: `VICTORY_BAR_SMART_MB=512` ölçülen pencerede nötr, `VICTORY_PORT_CBV=1` küçük medyan maliyetliydi; ısı kaynaklı pencere taşıması ve yerinde CBV yolu bu sahnede tetiklenmedi.
 - 🟡 Statik kapılar temiz, ancak `clippy` tabanı `63` kaynak uyarıdır (yeni uyarı yok).
 
 📄 Ayrıntı: [KNOWN-LIMITS.md](KNOWN-LIMITS.md).

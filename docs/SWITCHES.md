@@ -50,11 +50,15 @@ Detection alone never changes a default. For example, the low-VRAM suggestion `c
 | `VICTORY_PRESSURE_CARD_PERCENT` | off | 13B.2 run p99 `266 ms`, median `12.9 FPS` → opt-in |
 | `VICTORY_ALIAS_RT` | off | 13B.2: 300 aliased RT / 388 MB virtual saving, no visual artifacts; repeat B median `19.6` vs A `19.4 FPS` (first `17.8` run was noise) → **GO, opt-in** |
 | `VICTORY_READBACK_POOL` | off | 13B.2: `5707` reuses / `72` allocations, allocation time about `2.43 s → 19.5 ms`; C kept median `19.4 FPS`, p99 `1318.6 → 381.2 ms` → **GO, opt-in** |
+| `VICTORY_BAR_SMART_MB` | `0` (off) | 13B-3.1: `=<MB>` caps smart GDDR6 window placement; access heat halves each second, at most four windows move per sweep under a 97 % budget line, and a window never moves while a descriptor slot holds its copy. Unset or `0` keeps the old first-come `VICTORY_WINDOWS_BAR_MB` path. |
+| `VICTORY_PORT_CBV` | off | 13B-3.2: `=1` reads constant buffers as raw bytes through their slots' twins (root ones as root SRVs), removing per-submission fills. Surface-drop risk on 8 GB NVIDIA cards is not measured here; the shader cache gets a separate key only while on, so default caches are unchanged. |
 | `VICTORY_SUBMIT_CORE` | on (pinning) | Physical-core pinning confirmed in every clean run |
 | `VICTORY_HOST_WAVE` | profile setting | W32/W64 validate gates run every round; 2 known TGSM limits |
 | `VICTORY_AMBIENT_FLOOR` | `0.42` (profile) | Partial dark-scene mitigation; issue remains → [KNOWN-LIMITS.md](KNOWN-LIMITS.md) |
 
 `VICTORY_TEXTURE_ROOM_EXACT`, `VICTORY_ARENA_LINE`, `VICTORY_ARENA_BUDGET`, `VICTORY_PRESSURE_CARD_PERCENT`, `VICTORY_BURY_ASIDE` and `VICTORY_LAND_ASIDE` share the same rationale: unit tests and gates are clean, but without median evidence the default does not change. `VICTORY_ALIAS_RT` and `VICTORY_READBACK_POOL` passed their 13B.2 gates and live A/B with no systematic median regression or visual artifacts, so both are **GO but opt-in**: an improvement on one hardware class is not proof for 8 GB VRAM or AMD, which were not measured.
+
+Wave 13B-3 adds two more opt-ins. `VICTORY_BAR_SMART_MB` was neutral (`20.1 → 20.0 FPS`, median `49.7 → 50.0 ms`) and its five-second log showed `4 of 512 MB in 2 windows; 0 moved in, 0 out`, so the heat-driven move never triggered in that scene; it stays off by default. `VICTORY_PORT_CBV=1` measured `19.3 FPS / 51.7 ms` against a `20.1 FPS / 49.7 ms` baseline and its log showed `0 tables' constant buffers read by the card in place ... copied as before: 1-2 not in place`, so the expected fill elimination did not trigger either; it is **NO-GO for a default** while the code remains available behind the switch. The A2 baseline repeat (`18.5 FPS / 55.7 ms`) puts these differences inside the observed run-to-run spread. No crash, surface drop or visual degradation was seen in the B/C/D captures, so neither package was reverted. 8 GB VRAM and AMD remain unmeasured.
 
 ## The cost of changing a default
 

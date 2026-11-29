@@ -33,18 +33,19 @@ This document lists measured or recorded shortcomings without exaggeration. "NO-
 - **Scene-window differences:** Wave 13A's `18.2 FPS` did not repeat in Wave 13B (`13.0 FPS` corrected baseline). This is attributed to scene/cache/thermal windows; no improvement is claimed.
 - **VRAM measurement:** large MB values are cumulative upload counters, not instantaneous usage. The reliable instantaneous peak is `15280 MB` against a `15339 MB` budget on the 16 GB card. The VRAM saving from the texture cap was not directly proven. Wave 13B.2's `87059 → 80570 MB` counter drop is likewise not instantaneous VRAM; the alias path's `388 MB` is a virtual-address saving measured by its own statistics, not a peak-usage claim.
 - **RAM:** 64 GB system RAM is recommended. Wave 12 recorded a `32.64 GB` working-set peak and `41.46 GB` commit; no leak sign.
+- **13B-3 opt-ins:** `VICTORY_BAR_SMART_MB=512` was neutral (`20.1 → 20.0 FPS`) and its log showed `0 moved in, 0 out`; `VICTORY_PORT_CBV=1` measured `19.3 FPS` against a `20.1 FPS` baseline and its log showed `0 tables' constant buffers read by the card in place`. The A2 baseline repeat (`18.5 FPS`) puts both inside the run-to-run spread; no gain is claimed and neither switch is a default.
 - **CPU bound:** submission preparation and copies dominate most sessions; `victory-submit` stays pinned to a physical core, and no new helper threads were added by default.
 
 ## 5. Hardware coverage
 
-- 8 GB VRAM and AMD were not broadly A/B validated in this session. `VICTORY_TEXTURE_MAX_SIZE`, `VICTORY_PORT_CONSTANTS`, `VICTORY_LIBRARY_*` and other memory switches therefore stay off or at their existing values. The 13B.2 alias-RT and readback-pool packages are **GO but opt-in** for the same reason: clean gates and a clean A/B on the 16 GB card are not evidence for another class.
+- 8 GB VRAM and AMD were not broadly A/B validated in this session. `VICTORY_TEXTURE_MAX_SIZE`, `VICTORY_PORT_CONSTANTS`, `VICTORY_LIBRARY_*` and other memory switches therefore stay off or at their existing values. The 13B.2 alias-RT and readback-pool packages are **GO but opt-in** for the same reason: clean gates and a clean A/B on the 16 GB card are not evidence for another class. The 13B-3 ReBAR and port-5 packages are also opt-in and off by default; port 5 is additionally **NO-GO for a default** because its expected fill elimination did not trigger and a small median cost was recorded.
 - The Wave64 `CS 2761/2763` gap concerns a 32-lane decal collector; related ports were reverted twice.
 - Upscaler/frame-generation paths for other GPUs (e.g. RTX 20/30 series, RDNA) were inactive in this SDR environment and could not be measured. This is recorded as lack of evidence, not as a licensing or interest reason.
 
 ## 6. Stability and tooling
 
 - The first launch can occasionally exit before D3D12 initialization; relaunching normally succeeds.
-- `clippy --workspace --all-targets` exits 0 but reports **63 source warning locations** (dead-code, `dropping_copy_types`, `manual_is_multiple_of`). No new warnings were added in 13B.2; a separate cleanup round is needed.
+- `clippy --workspace --all-targets` exits 0 but reports **63 source warning locations** (dead-code, `dropping_copy_types`, `manual_is_multiple_of`). No new warnings were added in 13B.2 or 13B-3; a separate cleanup round is needed.
 - Two timing-sensitive `watch.rs` tests can stall under parallel load; Wave 13B obtained `492/0` on the third full run and Wave 13B.2 obtained `498/0` after a repeat, neither round touching that file.
 - PowerShell 5.1 case-insensitive `-match` could not catch the `I` in `VICTORY_*`, so the first four Wave 13A runs did not apply the switches; the harness was fixed to `-cmatch` and the runs repeated. A similar trap remains in `w6-live-test.ps1`.
 - `Select-String -InputObject` does not count lines in an array, so older harnesses could report a misleading `ERROR=0`; the new harness counts line by line.
