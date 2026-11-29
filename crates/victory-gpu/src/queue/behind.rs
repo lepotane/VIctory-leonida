@@ -1,4 +1,4 @@
-//! Submissions prepared and sent by a thread of ours, in order, instead of by
+﻿//! Submissions prepared and sent by a thread of ours, in order, instead of by
 //! the thread of the title that submits them (`VICTORY_ASYNC_SUBMIT=1`).
 //!
 //! The idea and the argument are fxceless/victory-fork's, commit f85101b6
@@ -84,9 +84,11 @@ pub(super) trait Work: Send {
     }
     /// Does it. `forced`: its wait was not met.
     fn go(self, forced: bool);
+
     /// A mark taken when an entry that runs is put in the line (by the thread
     /// that puts it, before the line's lock): the round of the heaps' records
     /// begun after that (`crate::heap_marks`). 0: none.
+
     fn mark_now() -> u64 {
         0
     }
@@ -361,7 +363,9 @@ impl<W: Work> Lane<W> {
             entry
         };
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
+
         // The highest mark of what it is made of (`crate::heap_marks`).
+
         let mut mark = entry.mark;
         if entry.what.ask().is_some() && !entry.what.folded() && entry.what.raises() {
             // A wait that goes: what its queue has behind it was written
@@ -509,6 +513,7 @@ impl Work for Job {
             recordings.iter().for_each(|r| r.wait());
         }
     }
+
 
     fn met(ask: &Ask) -> bool {
         match ask {
@@ -685,7 +690,9 @@ impl Work for Job {
             }
         }
         // (The mark was this submission's alone.)
+
         crate::heap_marks::set_mark(0);
+
         STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     }
 }
@@ -1057,6 +1064,9 @@ mod tests {
         static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         /// The marks submissions were done with, by name.
         static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+
+
+
     }
 
     fn fence() -> usize {

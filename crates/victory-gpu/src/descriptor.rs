@@ -1,4 +1,4 @@
-//! Descriptor heaps: zeroed memory, with handles that are plain addresses
+﻿//! Descriptor heaps: zeroed memory, with handles that are plain addresses
 //! (CPU and GPU alike, as on the console).
 //!
 //! Descriptor sizes: views 32 bytes and samplers 16, the size of RDNA 2's
@@ -271,10 +271,11 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     SyncedHeaps(Some(mine))
 }
 
+
 /// [`begin_sync_heaps`] for a submission that needs round `mark` (one that
 /// began after what it reads was written, `crate::heap_marks`): asked for if
-/// it has not been. 0: as [`begin_sync_heaps`]. Ported from
-/// Belobug/VIctory-Belobug-AMD 673be0e and a609a2f.
+/// it has not been. 0: as [`begin_sync_heaps`].
+
 #[cfg(windows)]
 pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
     if mark == 0 || !sync_aside() {
@@ -289,20 +290,24 @@ pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
     let asked = rounds.0 < mark;
     rounds.0 = rounds.0.max(mark);
     drop(rounds);
+
     use crate::heap_marks::{EARLY_ROUNDS, LATE_ROUNDS, STATS};
     if asked {
         SYNC_ROUNDS.1.notify_all();
         STATS[LATE_ROUNDS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     } else {
         STATS[EARLY_ROUNDS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
     }
     SyncedHeaps(Some(mark))
 }
+
 
 /// The number of a round of the heaps' records that begins after this call,
 /// asked for if none is waiting to begin (at the title's submit: the round
 /// runs while the submission waits in the line). 0 if the records are not
 /// synced by a thread of their own (or it has not started yet).
+
 #[cfg(windows)]
 pub(crate) fn round_after_now() -> u64 {
     if !sync_aside() {
@@ -312,18 +317,24 @@ pub(crate) fn round_after_now() -> u64 {
     if rounds.1 == 0 && rounds.0 == 0 {
         return 0;
     }
+
     let (round, ask) = crate::heap_marks::round_after(rounds.0, rounds.1);
+
     if ask {
         rounds.0 = round;
         drop(rounds);
         SYNC_ROUNDS.1.notify_all();
+
         crate::heap_marks::STATS[crate::heap_marks::ROUNDS_ASKED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
     }
     round
 }
 
+
 /// The number of the first round that begins after this call, not asked for
 /// ([`begin_sync_heaps_after`] asks for it if nobody did).
+
 #[cfg(windows)]
 pub(crate) fn round_mark() -> u64 {
     if !sync_aside() {

@@ -4030,6 +4030,7 @@ fn late_line(frames: f64) {
     dynamic_wait_line(frames);
     crate::port::log(frames);
     crate::watch::port_guard_line(frames);
+    crate::port_journal::line(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
@@ -5965,6 +5966,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         ahead.part(13);
         // Descriptors the title copied into placed heaps directly, before
+
         // command lists that index those slots are submitted. (Begun first:
         // again after a wait for flights, whose landings wrote title memory,
         // as the round began here saw them; the first is not waited for.)
@@ -5986,6 +5988,7 @@ impl Host {
                     crate::descriptor::begin_sync_heaps()
                 }
             }
+
         };
         // That list runs first, and is one of the submission's from here on.
         let with: Vec<&HostList>;
@@ -6156,9 +6159,11 @@ impl Host {
         stage.next("submit: waiting for the heaps' records");
         let heaps_began = std::time::Instant::now();
         drop(heaps_synced);
+
         if crate::heap_marks::on() {
             crate::heap_marks::heaps_waited(heaps_began.elapsed().as_nanos() as u64);
         }
+
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
@@ -7949,6 +7954,11 @@ impl HostList {
                         crate::heap_marks::prep_wrote();
                     }
                     crate::port::copied(dst, src, len);
+                    // Renderer port #7: into a heap's records, the rounds
+                    // asked earlier did not see it.
+                    if crate::descriptor::in_shader_heap(dst, len) {
+                        crate::heap_marks::prep_wrote();
+                    }
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
@@ -7976,8 +7986,10 @@ impl HostList {
                 }
                 Step::Placed(p) => {
                     let started = std::time::Instant::now();
+
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::heap_marks::prep_wrote();
+
                     }
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     batch.fill();
@@ -8005,9 +8017,11 @@ impl HostList {
                     if matches!(step, Step::Run(_)) {
                         batch.title_written();
                         // (It may write anywhere, a heap's records too.)
+
                         if crate::heap_marks::on() {
                             crate::heap_marks::prep_wrote();
                         }
+
                     }
                     let _step = crate::timeline::span("a step of ours");
                     work();

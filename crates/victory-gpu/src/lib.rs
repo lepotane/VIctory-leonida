@@ -1,4 +1,4 @@
-//! D3D12.X on host D3D12.
+﻿//! D3D12.X on host D3D12.
 //!
 //! D3D12.X records commands from code inlined into the title, which writes
 //! packets into the command list while its put pointer is below a limit and
@@ -60,6 +60,10 @@ mod inplace;
 mod land;
 #[cfg(windows)]
 mod port;
+
+#[cfg(windows)]
+mod port_journal;
+
 pub mod list;
 pub mod object;
 pub mod pipeline;
