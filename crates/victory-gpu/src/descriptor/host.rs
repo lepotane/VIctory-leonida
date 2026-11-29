@@ -4478,9 +4478,13 @@ fn make_twinned(
             // A null resource with a raytracing-AS dimension names a guest
             // TLAS. With native structures active it must point at the host
             // structure that replaced it, not at the guest address.
+            // VICTORY_DXR_NO_RTAS_SRV=1 restores the pre-native descriptor
+            // behaviour; the guest VA still reaches shaders via the view
+            // address table.
             if *resource == 0
                 && desc.is_some_and(|d| d[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32)
                 && crate::dxr::enabled()
+                && !crate::dxr::no_rtas_srv()
             {
                 let words = desc.unwrap();
                 let guest_tlas_va = u64::from(words[4]) | (u64::from(words[5]) << 32);
@@ -5311,8 +5315,11 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     // A null RTAS SRV still needs a *valid* structure address: a null VA here
     // removes the device. The permanent empty TLAS is built at activation.
+    // VICTORY_DXR_NO_RTAS_SRV=1 skips this path and keeps the old null-view
+    // behaviour.
     if words[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
         && crate::dxr::enabled()
+        && !crate::dxr::no_rtas_srv()
     {
         let Some(host) = host() else { return };
         let location = crate::dxr::empty_tlas_srv().map_or(0, |(va, _)| va);
