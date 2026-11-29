@@ -7,7 +7,7 @@
 //! returns `None` before it touches the device, and the bridge entry points are
 //! no-ops.
 //!
-//! Six A/B isolation switches can disable one activation-time path each for
+//! Seven A/B isolation switches can disable one activation-time path each for
 //! fault isolation, all likewise opt-in with the exact string `"1"` and OFF by
 //! default: `VICTORY_DXR_NO_HOST` skips host activation entirely,
 //! `VICTORY_DXR_NO_CROSS_QUEUE` skips the compute fence path,
@@ -17,6 +17,8 @@
 //! Tier 1.1 feature query. `VICTORY_DXR_NO_CORE` goes further and skips the
 //! `ID3D12Device5` cast and all runtime state setup: host creation and the
 //! shader-side `VICTORY_DXR` request stay unchanged, but no DXR state is made.
+//! `VICTORY_DXR_NO_CLAIM` skips only the submission-thread claim, so no
+//! `ThreadId` is stored in [`GATE`]; every other DXR path stays unchanged.
 //! None of them disables the host's direct-queue flow.
 //!
 //! Thread isolation: prebuild queries, result/scratch allocation, arena reads
@@ -134,7 +136,8 @@ fn ab_switch_value(name: &str, value: Option<&OsStr>) -> bool {
         | "VICTORY_DXR_NO_RTAS_SRV"
         | "VICTORY_DXR_NO_EMPTY_TLAS"
         | "VICTORY_DXR_NO_TIER_QUERY"
-        | "VICTORY_DXR_NO_CORE" => enabled_by(value),
+        | "VICTORY_DXR_NO_CORE"
+        | "VICTORY_DXR_NO_CLAIM" => enabled_by(value),
         _ => false,
     }
 }
@@ -172,6 +175,15 @@ pub(crate) fn no_tier_query() -> bool {
 pub(crate) fn no_core() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| ab_switch("VICTORY_DXR_NO_CORE"))
+}
+
+/// Skips the submission-thread claim itself: no `ThreadId` is stored in
+/// [`GATE`], so [`bind_submission_thread`] reports `false` and no thread is
+/// recognised as the submission thread. Every other DXR path is untouched.
+/// Off by default.
+pub(crate) fn no_claim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| ab_switch("VICTORY_DXR_NO_CLAIM"))
 }
 
 /// Skips creating and using the compute-side cross-queue fence path. The
@@ -345,7 +357,7 @@ static GATE: SubmissionGate = SubmissionGate::new();
 /// Claims the calling thread as the submission thread. Call once before the
 /// first submission; recording threads never call it.
 pub fn bind_submission_thread() -> bool {
-    if no_host() {
+    if no_host() || no_claim() {
         return false;
     }
     GATE.claim()
@@ -4670,6 +4682,7 @@ mod tests {
             "VICTORY_DXR_NO_EMPTY_TLAS",
             "VICTORY_DXR_NO_TIER_QUERY",
             "VICTORY_DXR_NO_CORE",
+            "VICTORY_DXR_NO_CLAIM",
         ] {
             assert!(ab_switch_value(name, Some(OsStr::new("1"))), "{name}");
             for off in [
@@ -4698,6 +4711,7 @@ mod tests {
         assert!(!no_host(), "host activation is on by default");
         assert!(!no_tier_query(), "tier query is on by default");
         assert!(!no_core(), "DXR core creation is on by default");
+        assert!(!no_claim(), "submission-thread claim is on by default");
         assert!(!no_empty_tlas(), "empty TLAS build is on by default");
         assert!(!enabled(), "no device is queried when the switch is off");
         assert!(tlas_srv(0x1000).is_none());
