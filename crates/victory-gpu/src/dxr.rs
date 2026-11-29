@@ -1548,7 +1548,7 @@ fn create_as_slab(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource> {
 /// dense liveness slot. The slot list is uploaded alongside the instance
 /// descriptors, so no device-side hash lookup is needed for the GC signal.
 const PATCH_HLSL: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), RootSRV(t0), RootSRV(t1), RootSRV(t2), RootUAV(u0), RootUAV(u1), RootUAV(u2)"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), SRV(t2), UAV(u0), UAV(u1), UAV(u2)"
 cbuffer Params : register(b0) {
     uint num_instances;
     uint cur_epoch;
@@ -1665,6 +1665,7 @@ fn epoch_pass(device: &ID3D12Device) -> Option<&'static EpochPass> {
             device.CreateRootSignature::<ID3D12RootSignature>(0, bytes).ok()?
         };
         let code = crate::host::compile(PATCH_HLSL, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .inspect_err(|e| tracing::warn!(error = %e, "epoch patch shader did not compile"))
             .ok()?;
         let pipeline = unsafe {
             device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -1675,6 +1676,7 @@ fn epoch_pass(device: &ID3D12Device) -> Option<&'static EpochPass> {
                 },
                 ..Default::default()
             })
+            .inspect_err(|e| tracing::warn!(error = %e, "epoch patch pipeline was not created"))
             .ok()?
         };
         Some(EpochPass { root, pipeline })
@@ -4191,6 +4193,34 @@ mod tests {
         let guard = GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         GATE.release();
         guard
+    }
+
+    #[test]
+    fn patch_shader_root_signature_uses_valid_hlsl_tokens() {
+        let rs = PATCH_HLSL
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("#define RS \"")
+                    .and_then(|rest| rest.strip_suffix('"'))
+            })
+            .expect("patch shader must define a root signature");
+        assert_eq!(
+            rs,
+            "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), SRV(t2), UAV(u0), UAV(u1), UAV(u2)"
+        );
+        assert!(!rs.contains("RootSRV"), "{rs}");
+        assert!(!rs.contains("RootUAV"), "{rs}");
+        for binding in [
+            "ByteAddressBuffer guest_inst : register(t0);",
+            "ByteAddressBuffer host_table : register(t1);",
+            "ByteAddressBuffer slot_ids : register(t2);",
+            "RWByteAddressBuffer host_inst : register(u0);",
+            "RWByteAddressBuffer blas_last_epoch : register(u1);",
+            "RWByteAddressBuffer mirror_inst : register(u2);",
+        ] {
+            assert!(PATCH_HLSL.contains(binding), "missing {binding}");
+        }
     }
 
     #[test]
