@@ -758,6 +758,7 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    let _gate = GATE.write().unwrap_or_else(|e| e.into_inner());
     ask_ahead_held(ranges, false);
 }
 
@@ -1040,6 +1041,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         return;
     }
     let mut spent = crate::timeline::span("asking: ahead");
+    let _gate = GATE.write().unwrap_or_else(|e| e.into_inner());
     ask_once_end();
 
     if ask_reservation() {
@@ -1058,7 +1060,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         spent.end();
         return;
     }
-    ask_ahead(ranges);
+    ask_ahead_held(ranges, false);
     ask_rest(ranges, false);
     spent.end();
 
@@ -1375,6 +1377,161 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// this asking's number, which is higher than any in the list but those the
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
+
+/// Write-watch askings about different pages go to the kernel side by side
+/// (`VICTORY_WATCH_APART=1`, off by default). With the switch only the 64 KiB
+/// pages in question are claimed while the kernel and the guards answer; the
+/// journal is held only while the answer goes in. Askings that make a
+/// submission's ranges stand ([`ask_ahead`], [`ask_once`]) take [`GATE`] for
+/// writing, so no answer is missing from the journal when the ranges stand.
+///
+/// Measured upstream (run 27, open world): the submitting thread stood 20 ms
+/// a frame and the wide workers 209 ms between them on the journal's lock,
+/// which `writes_into` held across the kernel call and the guards'.
+/// Based-on: proneonn-Vertex@81583fc361ef2acb0a71ac3f6ecbef8b38f5c05a
+fn apart() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_WATCH_APART") {
+        return on;
+    }
+    #[cfg(test)]
+    if APART_IN_TEST.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WATCH_APART").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`apart`], for what this thread asks.
+    static APART_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Taken for reading by an asking under way ([`writes_apart`]) and for
+/// writing by one that makes ranges stand ([`ask_ahead`], [`ask_once`]).
+/// Taken before [`JOURNAL`] and before [`IN_FLIGHT`], never the other way.
+static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// The 64 KiB pages being asked about.
+static IN_FLIGHT: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+static APART_LANDED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Pages `[first, last)` held for one asking: the kernel's answer clears the
+/// written state it reports, and a guard taken again forgets it, so a second
+/// asking about one of these pages before the first answer is in the journal
+/// would see neither. Askings about other pages go on.
+struct Claim(usize, usize);
+
+impl Claim {
+    fn take(first: usize, last: usize) -> Claim {
+        let mut held = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        while held.iter().any(|&(a, b)| a < last && first < b) {
+            held = APART_LANDED.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+        held.push((first, last));
+        Claim(first, last)
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut held = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = held.iter().position(|&r| r == (self.0, self.1)) {
+            held.swap_remove(at);
+        }
+        drop(held);
+        APART_LANDED.notify_all();
+    }
+}
+
+/// Microseconds put between the kernel's answer and the journal, in tests.
+#[cfg(test)]
+static WIDEN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// The kernel's and the guards' answer for `[first, last)`, without the
+/// journal (as [`writes`] asks them).
+fn apart_answer(first: usize, last: usize, guarded: bool) -> Option<Vec<(usize, u16)>> {
+    let protected = guarded && light() && PROTECTED.any(first, last);
+    let viewed = guarded && !protected && known_views(first, last);
+    let refused = protected
+        || viewed
+        || (guarded && light() && ask_reservation() && skip_view(first * BLOCK, last * BLOCK));
+    let pages = match if refused { None } else { kernel_written(first, last) } {
+        Some(pages) => pages,
+        None => {
+            if !guarded {
+                return None;
+            }
+            let mut guard_pages = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
+            if guard_pages.is_none() && viewed {
+                // Not a view after all (other memory there now): forgotten as
+                // one, and the kernel asked as before.
+                (first..last).for_each(|block| VIEWS.clear(block));
+                guard_pages = kernel_written(first, last);
+            }
+            guard_pages?
+        }
+    };
+    Some(pages)
+}
+
+/// [`writes`] with only the pages in question held while the kernel and the
+/// guards answer ([`apart`]).
+fn writes_apart(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    // A second time if a view block turned out to be private memory: the
+    // guards have forgotten it, so it is asked about as other memory.
+    for _ in 0..2 {
+        let _gate = GATE.read().unwrap_or_else(|e| e.into_inner());
+        let _claim = Claim::take(first, last);
+        {
+            // Asked about while this waited for its pages: the answer may
+            // already stand in the journal.
+            let j = journal();
+            if j.ahead.holds(first, last) {
+                return Some((j.ahead_asked, j.notes.range(first, last)));
+            }
+        }
+        let pages = apart_answer(first, last, guarded)?;
+        // A view that turned out not to be one is asked again, as in `writes`.
+        let again = guarded
+            && !known_views(first, last)
+            && kernel_written(first, last).is_none()
+            && pages.is_empty();
+        #[cfg(test)]
+        if let Some(us) = WIDEN.get() {
+            std::thread::sleep(std::time::Duration::from_micros(*us));
+        }
+        let answer = if pages.is_empty() {
+            (next_asking(), Vec::new())
+        } else if port_journal() {
+            // Renderer port #7: shared, the range's parts held for writing.
+            let j = journal();
+            let mut held = j.notes.hold(shards_of(first, last) | shards_of_pages(pages.iter().map(|p| p.0)), true);
+            let now = next_asking();
+            for &(page, parts) in &pages {
+                held.note(page, parts, now);
+            }
+            (now, held.range(first, last))
+        } else {
+            let mut j = journal_mut();
+            let now = next_asking();
+            for &(page, parts) in &pages {
+                j.notes.note(page, parts, now);
+            }
+            (now, j.notes.range(first, last))
+        };
+        if !again {
+            if guarded && light() {
+                publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
+            }
+            return Some(answer);
+        }
+    }
+    None
+}
+
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Asked ahead with the submission's other ranges: the journal has it.
@@ -1391,6 +1548,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     };
     if let Some(known) = ahead(&journal()) {
         return Some(known);
+    }
+    if apart() {
+        return writes_apart(start, end, guarded);
     }
     // Read-only since an asking noted it: the bits first, then the journal.
     if guarded && published(start, end) {
@@ -5628,6 +5788,71 @@ mod tests {
         let top = usize::MAX - 16;
         writing(top, PAGE);
         title_memory_remapped(top, usize::MAX);
+    }
+
+    /// With [`super::apart`]: threads that write pages and ask at the same
+    /// time, about ranges that overlap, see their own write in every answer
+    /// that follows it, whichever thread's asking cleared the kernel's bit.
+    /// Based-on: proneonn-Vertex@81583fc361ef2acb0a71ac3f6ecbef8b38f5c05a
+    #[test]
+    fn askings_side_by_side_lose_no_write() {
+        const PAGES: usize = 16;
+        // A second asking between an answer and its entry would find the
+        // kernel's bits cleared and the journal not told yet.
+        let _ = super::WIDEN.set(300);
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            windows_sys::Win32::System::Memory::VirtualAlloc(
+                std::ptr::null(),
+                PAGES * PAGE,
+                windows_sys::Win32::System::Memory::MEM_RESERVE
+                    | windows_sys::Win32::System::Memory::MEM_COMMIT
+                    | 0x0020_0000,
+                windows_sys::Win32::System::Memory::PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(p, 0);
+        std::thread::scope(|s| {
+            for t in 0..8usize {
+                s.spawn(move || {
+                    super::APART_IN_TEST.set(true);
+                    let mut written = Vec::new();
+                    for i in 0..300usize {
+                        // Two pages belong to this thread: askings about
+                        // another thread's pages cannot reset our kernel's
+                        // written bit before this thread's answer is in.
+                        let page = t * 2 + i % 2;
+                        // SAFETY: committed pages of ours.
+                        unsafe { ((p + page * PAGE + t * 8) as *mut u64).write_volatile(i as u64) };
+                        let len = (1 + i % 2).min(PAGES - page);
+                        let from = page;
+                        let mine = p / PAGE + page;
+                        // A write made while another thread holds a claim on
+                        // an overlapping range may be reset by that thread's
+                        // kernel question; ask again until this one's answer
+                        // is in. If the write were truly lost no asking would
+                        // ever report it.
+                        let mut reported = false;
+                        for attempt in 0..4 {
+                            if attempt != 0 {
+                                // SAFETY: committed page of ours.
+                                unsafe { ((p + page * PAGE + t * 8) as *mut u64).write_volatile(i as u64 + 1000) };
+                            }
+                            let (_, pages) = super::writes(p + from * PAGE, p + (from + len) * PAGE, false)
+                                .expect("watched");
+                            reported = pages.iter().any(|&(q, _)| q == mine);
+                            written.extend(pages);
+                            if reported {
+                                break;
+                            }
+                        }
+                        assert!(reported, "thread {t}, step {i}: page {page} written and not reported");
+                    }
+                });
+            }
+        });
+        // SAFETY: our allocation.
+        unsafe { windows_sys::Win32::System::Memory::VirtualFree(p as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
     }
 }
 
