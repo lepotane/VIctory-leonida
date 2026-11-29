@@ -565,10 +565,18 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
 
-/// Bytes of the texture blocks no texture holds: the card's memory in use
-/// by us that new textures take first.
+/// Bytes of the free ranges of the texture blocks as they are now: the card's
+/// memory in use by us that new textures take first. Pieces that were given
+/// back but still rest ([`REST`]), and free space split into ranges too small
+/// for the next texture, are not counted (`trustno1@7fb6676`, issue #1496).
 pub(crate) fn texture_room() -> u64 {
-    (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+    free_bytes(&lock(&TEXTURES))
+}
+
+/// The free ranges of the blocks now, excluding pieces that still rest and
+/// space split into ranges too small to use ([`texture_room`]).
+fn free_bytes<B>(pool: &Pool<B>) -> u64 {
+    pool.blocks.iter().flatten().map(|b| b.room).sum()
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -703,6 +711,26 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     }
 }
 
+/// Rule out only descriptions that cannot use 4 KiB alignment (`DoubleGhosty@0289d1f`).
+/// One slice is a lower bound for arrays and volumes: a small slice is not
+/// rejected because the whole array is large.
+fn small_alignment_might_fit(d: &D3D12_RESOURCE_DESC) -> bool {
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        || d.SampleDesc.Count != 1
+        || d.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN
+        || d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        || d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+    {
+        return false;
+    }
+    let Some((bytes, block)) = crate::resource::element(d.Format.0 as u32) else { return true };
+    d.Width
+        .div_ceil(block)
+        .checked_mul(u64::from(d.Height).div_ceil(block))
+        .and_then(|blocks| blocks.checked_mul(bytes))
+        .is_some_and(|minimum| minimum <= u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT))
+}
+
 /// A texture of `desc` (no target, depth or unordered access) in a block;
 /// `None`: not pooled, or the host refused.
 ///
@@ -720,10 +748,13 @@ pub(crate) unsafe fn texture(
     // (the top mip is 64 KiB at most): 64 KiB each otherwise.
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+    // `DoubleGhosty@0289d1f`: do not ask the driver for 4 KiB alignment when
+    // the description cannot possibly use it. The driver still decides in
+    // the remaining cases; only the failed probe is skipped.
+    d.Alignment = if small_alignment_might_fit(&d) { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
     // SAFETY: plain queries.
     let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+    if d.Alignment != 0 && (info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment) {
         d.Alignment = 0;
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     }
@@ -940,6 +971,54 @@ mod tests {
         assert_eq!(pool.take(BLOCK / 2, 65536, 0, make).unwrap().1, 6);
         assert_eq!(made.get(), n);
         assert!(pool.take(BLOCK, 65536, 0, make).is_none());
+    }
+
+    /// Descriptions that cannot use 4 KiB alignment skip the failed driver
+    /// probe; unknown formats and large arrays of small slices still let the
+    /// driver decide.
+    #[test]
+    fn small_alignment_skips_only_impossible_descriptions() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+        let mut d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 128,
+            MipLevels: 1,
+            Format: DXGI_FORMAT(28),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert!(small_alignment_might_fit(&d), "one small slice still fits");
+        d.Format = DXGI_FORMAT(0);
+        assert!(small_alignment_might_fit(&d), "unknown formats keep the driver query");
+        d.Format = DXGI_FORMAT(28);
+        d.Width = u64::MAX;
+        assert!(!small_alignment_might_fit(&d));
+        d.Width = 64;
+        d.SampleDesc.Count = 4;
+        assert!(!small_alignment_might_fit(&d), "no 4 KiB alignment for MSAA");
+        d.SampleDesc.Count = 1;
+        d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        assert!(!small_alignment_might_fit(&d));
+    }
+
+    /// The bytes credited to the texture budget are the free ranges that
+    /// exist now: a piece that was given back but still rests is not room,
+    /// and neither is free space too fragmented for the next piece.
+    #[test]
+    fn budget_room_counts_only_free_ranges_now() {
+        let mut pool: Pool<u64> = Pool::new(2);
+        let make = || Some(1);
+        let quarter = BLOCK / 4;
+        assert_eq!(free_bytes(&pool), 0);
+        let (first, _, _) = pool.take(quarter, 65536, 0, make).unwrap();
+        assert_eq!(free_bytes(&pool), BLOCK - quarter);
+        pool.give(first, 0);
+        // Still resting: not credited as room.
+        assert_eq!(free_bytes(&pool), BLOCK - quarter);
+        pool.reclaim(REST, 2, false);
+        assert_eq!(free_bytes(&pool), BLOCK);
     }
 
     /// Without room on the card no block is made for a texture that can

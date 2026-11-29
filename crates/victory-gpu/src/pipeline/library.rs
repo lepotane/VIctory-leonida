@@ -102,7 +102,10 @@ fn library_due(now: bool, added: u64, since_ms: u64) -> bool {
 /// pipeline added, as before.
 fn batched() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_BATCH").is_none_or(|v| v != "0"))
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_BATCH").is_none_or(|v| v != "0"));
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("VICTORY_LIBRARY_BATCH={}: batched library writes", u8::from(on)));
+    on
 }
 
 /// Whether the library's file is mapped ([`Blob`]) and saved through a
@@ -668,14 +671,20 @@ fn store(library: &Library, name: &HSTRING, pso: &ID3D12PipelineState) {
 }
 
 /// Whether a pipeline made while a save writes the library out is stored
-/// after the save, and handed to the draws that wait for it at once (on by
-/// default; `VICTORY_LIBRARY_STORE_LATER=0`: its worker waits for the save,
-/// as before). A save of a library of 4.78 GB (an RTX run of 2026-11-28)
-/// takes seconds, and every pipeline made meanwhile, one a frame waits for
-/// among them, waited for it before it was used.
+/// after the save, and handed to the draws that wait for it at once. Off by
+/// default (`VICTORY_LIBRARY_STORE_LATER=1` opts in): the write-13B.0 A/B on
+/// the clean base measured a median 14.8 FPS with it off against 13.7 FPS
+/// with it on, so it no longer meets the neutral-or-better median rule,
+/// although its p99 improved (340.6 -> 209.1 ms). A save of a library of
+/// 4.78 GB (an RTX run of 2026-11-28) takes seconds, and every pipeline made
+/// meanwhile, one a frame waits for among them, waited for it before it was
+/// used.
 fn store_later() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_STORE_LATER").is_none_or(|v| v != "0"))
+    let on = *ON.get_or_init(|| std::env::var("VICTORY_LIBRARY_STORE_LATER").is_ok_and(|v| v.trim() == "1"));
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("VICTORY_LIBRARY_STORE_LATER={}: storing pipelines made during a save after it", u8::from(on)));
+    on
 }
 
 /// A pipeline made during a save, for [`LATER`].
@@ -810,9 +819,12 @@ fn note_live(name: &HSTRING, pso: &ID3D12PipelineState) {
 /// 80,703 pipelines in 4.78 GB, of which the run loaded 986.
 fn keep_bytes() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
-    *BYTES.get_or_init(|| {
+    let bytes = *BYTES.get_or_init(|| {
         std::env::var("VICTORY_LIBRARY_KEEP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) << 20
-    })
+    });
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("VICTORY_LIBRARY_KEEP_MB={}: library rebuilt at the end of a run", bytes >> 20));
+    bytes
 }
 
 /// A run that used fewer pipelines than this (one that ended at the menu)
@@ -917,11 +929,19 @@ pub(crate) fn finish() {
 /// pipelines were added: at 4.78 GB (an RTX run of 2026-11-28) that was
 /// 4.78 GB of the file cache dirtied every 20 s while new pipelines came
 /// in, beside the title's own streaming. The save at the end of a run is
-/// not held back. `VICTORY_LIBRARY_SAVE_S=<seconds>`: that long whatever the size
-/// (20: as before).
+/// not held back. Off by default (`VICTORY_LIBRARY_SAVE_S=20`, as before):
+/// the write-13B.0 A/B measured median 13.6 FPS with size-based spacing
+/// against 14.8 FPS at a fixed 20 s, so the adaptive rule is opt-in via
+/// `VICTORY_LIBRARY_SAVE_S=adaptive`. A number sets that many seconds.
 fn save_every(bytes: u64) -> std::time::Duration {
     static ASKED: OnceLock<Option<u64>> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| std::env::var("VICTORY_LIBRARY_SAVE_S").ok().and_then(|v| v.trim().parse().ok()));
+    let asked = *ASKED.get_or_init(|| match std::env::var("VICTORY_LIBRARY_SAVE_S") {
+        Ok(v) if v.trim() == "adaptive" => None,
+        Ok(v) => Some(v.trim().parse().unwrap_or(20)),
+        Err(_) => Some(20),
+    });
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("VICTORY_LIBRARY_SAVE_S={:?}: save spacing (None: by library size)", asked));
     save_every_for(bytes, asked)
 }
 

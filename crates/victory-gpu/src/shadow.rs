@@ -144,6 +144,31 @@ struct Card {
     touched: std::sync::atomic::AtomicBool,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// Whether this is [`by_address`]'s copy of an arena. With
+    /// `VICTORY_ARENA_BUDGET=1` such bytes come from a counter of their own
+    /// (`ARENA_CARD_BYTES`) instead of the windows' (`WINDOW_CARD_BYTES`).
+    arena: bool,
+}
+
+/// Whether arenas are held to their own card budget (`trustno1@bc34ae7`).
+/// Opt-in: this tree's arenas are already capped in [`by_address`], and
+/// freeing the windows' room changes residency, which needs its own A/B.
+fn arena_budget() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ARENA_BUDGET").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Bytes alive of the card sides of title-memory arenas when they have their
+/// own budget ([`arena_budget`]).
+static ARENA_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Adds `len` to `counter` if the result stays within `most`.
+fn take_under(counter: &AtomicU64, len: u64, most: u64) -> bool {
+    if counter.fetch_add(len, Ordering::Relaxed) + len > most {
+        counter.fetch_sub(len, Ordering::Relaxed);
+        return false;
+    }
+    true
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -333,6 +358,7 @@ pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
+        + ARENA_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
 }
 
@@ -346,6 +372,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
+        + ARENA_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
     out
@@ -2620,7 +2647,9 @@ impl Drop for Shadow {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
-            if window {
+            if card.arena {
+                ARENA_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+            } else if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -4586,6 +4615,7 @@ impl Shadow {
                 sent: Mutex::default(),
                 touched: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
+                arena: false,
             });
         }
         let shadow = Arc::new(shadow);
@@ -4742,6 +4772,7 @@ mod land_tests {
             sent: Mutex::default(),
                 touched: Default::default(),
             size: len as u64,
+            arena: false,
         });
         Some(shadow)
     }
@@ -5164,6 +5195,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     sent: Mutex::default(),
                 touched: Default::default(),
                     size,
+                    arena: false,
                 };
                 (on_card, Some(card))
             }
@@ -5370,19 +5402,37 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // the targets grow for minutes with no room test of their own.
     let room = host.video_memory().is_none_or(|[budget, used, ..]| crate::resource::by_address_room(budget, used, len));
     let (staging, data) = host.shared_buffer(len)?;
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
+    let own = arena_budget();
+    let on_card = if !room {
+        None
+    } else if own {
+        // `trustno1@bc34ae7`: the arenas have their own counter, not the
+        // windows' room. Give the bytes back if the host refuses the buffer.
+        if take_under(&ARENA_CARD_BYTES, len, most) {
+            let made = host.uav_buffer(len);
+            if made.is_none() {
+                ARENA_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+            }
+            made
+        } else {
+            None
+        }
+    } else if USED.fetch_add(len, Ordering::Relaxed) + len <= most {
         host.uav_buffer(len)
     } else {
         None
     };
+    let arena = own && on_card.is_some();
     let buffer = match on_card {
         Some(buffer) => buffer,
         None => host.shared_buffer(len)?.0,
     };
     crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
-    // (Counted down with the windows' on the card when it goes.)
-    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    // (With its own budget the card side is counted in `ARENA_CARD_BYTES`.)
+    if !own {
+        WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    }
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
@@ -5395,6 +5445,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         sent: Mutex::default(),
         touched: Default::default(),
         size: len,
+        arena,
     });
     let shadow = Arc::new(shadow);
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
@@ -5484,6 +5535,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 sent: Mutex::default(),
                 touched: Default::default(),
                 size: len,
+                arena: false,
             };
             (on_card, Some(card))
         }

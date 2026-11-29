@@ -1819,6 +1819,24 @@ pub(crate) fn block_room(memory: Option<[u64; 4]>) -> bool {
     room
 }
 
+/// Whether the card is full enough that what it holds may be spilling into
+/// PC memory: at or over `VICTORY_PRESSURE_CARD_PERCENT` of its budget
+/// (`mavis140@08452833`; 0: always, the old behaviour). Adapted to this tree,
+/// where the idle timeout is `host::vram_idle_ms` rather than a single 5 s.
+#[cfg(windows)]
+fn card_spills(budget: u64, used: u64) -> bool {
+    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let percent = *PERCENT.get_or_init(|| {
+        std::env::var("VICTORY_PRESSURE_CARD_PERCENT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    });
+    card_spills_at(budget, used, percent)
+}
+
+#[cfg(any(windows, test))]
+fn card_spills_at(budget: u64, used: u64, percent: u64) -> bool {
+    budget == 0 || u128::from(used) * 100 >= u128::from(budget) * u128::from(percent.min(100))
+}
+
 /// [`block_room`]'s sum: `used` bytes in use and `kept` to come, with one
 /// more block, within `line`.
 #[cfg(any(windows, test))]
@@ -1841,9 +1859,24 @@ pub(crate) fn by_address_room(budget: u64, used: u64, len: u64) -> bool {
     by_address_fits(budget, used, len, targets_to_come())
 }
 
+/// `VICTORY_ARENA_LINE=1` holds arenas to the texture queue's line instead of
+/// the old 97 % of the budget (`trustno1@43a998a`). Opt-in: this tree's arenas
+/// are already capped by [`by_address_fits`] and a change of the line changes
+/// where ray-tracing structures live, which needs its own A/B evidence.
+fn arena_line() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ARENA_LINE").is_ok_and(|v| v.trim() == "1"))
+}
+
 #[cfg(any(windows, test))]
 fn by_address_fits(budget: u64, used: u64, len: u64, to_come: u64) -> bool {
-    used + len + to_come < budget / 100 * 97
+    let percent = if arena_line() { room_percent() } else { 97 };
+    by_address_fits_at(budget, used, len, to_come, percent)
+}
+
+#[cfg(any(windows, test))]
+fn by_address_fits_at(budget: u64, used: u64, len: u64, to_come: u64, percent: u64) -> bool {
+    used + len + to_come < budget / 100 * percent
 }
 
 /// The bytes of render targets and other host copies the host itself writes
@@ -2226,6 +2259,15 @@ pub(crate) fn let_go_idle() {
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
+        // `mavis140@08452833`: PC memory pressure only sends idle copies away
+        // when the card is full enough that its copies spill into PC memory.
+        // Opt-in (`VICTORY_PRESSURE_CARD_PERCENT=70`); the default 0 keeps the
+        // old behaviour, as every pressure change needs its own A/B evidence.
+        Some([budget, used, ..])
+            if crate::residency::pressured() && !card_spills(budget, used) =>
+        {
+            (600_000, u64::MAX)
+        }
         Some([budget, used, ..]) if keep => crate::host::vram_keep(budget, weighed(budget, used)),
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
@@ -3513,6 +3555,32 @@ mod tests {
         // Boundaries: 59 belongs to the preceding family, 66 is unmapped.
         assert_eq!(family(59), 53);
         assert_eq!(family(66), 66);
+    }
+
+    /// PC pressure keeps idle textures only when the card is full enough to
+    /// be spilling them; with the share at 0 (the default here) it always is.
+    #[test]
+    fn idle_textures_go_under_pressure_only_from_a_full_card() {
+        const GIB: u64 = 1 << 30;
+        let (roomy, tight) = (15_419 << 20, 11_900 << 20);
+        assert!(!card_spills_at(roomy, 9 * GIB, 70));
+        assert!(card_spills_at(tight, 9 * GIB, 70));
+        assert!(card_spills_at(16 * GIB, 20 * GIB, 70));
+        assert!(card_spills_at(roomy, GIB, 0));
+        assert!(card_spills_at(0, GIB, 70));
+        assert!(!card_spills_at(roomy, 9 * GIB, 250), "a share over 100 is 100");
+    }
+
+    /// An arena leaves the texture queue's room when it is held to that line
+    /// (`VICTORY_ARENA_LINE=1`); the old 97 % rule admits it later.
+    #[test]
+    fn an_arena_on_the_texture_line_leaves_the_queues_room() {
+        const MB: u64 = 1 << 20;
+        let budget = 6934 * MB; // an 8 GB card's budget
+        assert!(by_address_fits_at(budget, 6100 * MB, 256 * MB, 0, 97));
+        assert!(!by_address_fits_at(budget, 6100 * MB, 256 * MB, 0, 90));
+        assert!(by_address_fits_at(budget, 5000 * MB, 64 * MB, 0, 90));
+        assert!(!by_address_fits_at(budget, 6000 * MB, 64 * MB, 1141 * MB, 90));
     }
 
     /// A block of textures is made only while the card's whole use, with the
