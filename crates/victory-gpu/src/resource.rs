@@ -396,9 +396,61 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// The colour twin of title texture `this`, if it has one.
+/// Whether title texture `this` already has a colour twin. With lazy twins
+/// off this is the eager twin the host has made on first use.
+#[cfg(windows)]
+pub(crate) fn has_twin(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    if !crate::alias_rt::on() {
+        return hosted(this, true).and_then(|made| made.1).is_some();
+    }
+    let r = resource(this);
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    made.as_ref().is_some_and(|(_, twin)| twin.is_some())
+}
+
+/// Ensures title texture `this`'s depth-UAV colour twin is allocated if
+/// eligible (`VICTORY_ALIAS_RT=1`). With the switch off nothing is created
+/// here and the old eager path stays in force.
+#[cfg(windows)]
+fn ensure_twin(this: This) -> Option<std::sync::Arc<Twin>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() || !crate::alias_rt::on() {
+        return None;
+    }
+    // Ensure the primary host texture exists first.
+    let _ = hosted(this, true)?;
+    let r = resource(this);
+    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let (host, twin) = made.as_mut()?;
+    if let Some(existing) = twin.as_ref() {
+        return Some(existing.clone());
+    }
+    if r.host.twin_tried.swap(true, Relaxed) {
+        return None;
+    }
+    let created = twin_texture(&r.desc, &host.texture);
+    if r.desc.flags & 6 == 6 {
+        tracing::info!(
+            resource = ?this,
+            desc = ?r.desc,
+            twin = created.is_some(),
+            "alias_rt: depth texture with unordered access (lazy twin)"
+        );
+    }
+    *twin = created.clone();
+    created
+}
+
+/// The colour twin of title texture `this`, if it has one. Lazily allocated
+/// on first UAV use with `VICTORY_ALIAS_RT=1`, eager as before otherwise.
 #[cfg(windows)]
 pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
+    if crate::alias_rt::on() {
+        return ensure_twin(this);
+    }
     if this.is_null() {
         return None;
     }
@@ -410,6 +462,12 @@ pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
 pub(crate) fn twin_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    if crate::alias_rt::on() {
+        let twin = ensure_twin(this)?;
+        // SAFETY: as in `host_resource`: the twin lives as long as the host
+        // copy, which a depth texture keeps until the title releases it.
+        return Some(unsafe { &*std::ptr::from_ref(&twin.colour.texture) });
+    }
     if this.is_null() {
         return None;
     }
@@ -425,11 +483,15 @@ pub(crate) fn twin_resource<'a>(
 pub(crate) fn twin_plane_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    if this.is_null() {
-        return None;
-    }
-    let (_, twin) = hosted(this, true)?;
-    let twin = twin?;
+    let twin = if crate::alias_rt::on() {
+        ensure_twin(this)?
+    } else {
+        if this.is_null() {
+            return None;
+        }
+        let (_, twin) = hosted(this, true)?;
+        twin?
+    };
     // SAFETY: as in `twin_resource`.
     twin.plane
         .as_ref()
@@ -1185,6 +1247,9 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// Backed by physical-page aliased Tier-2 heap tiles (`crate::alias_rt`):
+    /// requires D3D12 aliasing barriers on write transitions.
+    pub(crate) aliased_rt: bool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1229,6 +1294,8 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// Whether lazy depth-UAV twin creation was already attempted.
+    twin_tried: std::sync::atomic::AtomicBool,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1612,7 +1679,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                     || !crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            let reserved = if partly {
+                host_texture_as(&r.desc, r.host.state, clear, true, None).map(|(t, _)| t)
+            } else {
+                None
+            };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1635,9 +1706,22 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 base = base_level(&r.desc, first);
             }
         }
-        let texture = match texture {
-            Some(texture) => Some(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+        // Physical-page aliasing of transient render targets is opt-in. With
+        // the switch off the address and footprint are never even asked for.
+        let alias = if crate::alias_rt::on() && !fills(&r.desc) {
+            Some((r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)))
+        } else {
+            None
+        };
+        let (texture, aliased_rt) = match texture {
+            Some(texture) => (Some(texture), false),
+            None if alias.is_some() => {
+                match host_texture_as(&r.desc.from_level(base), r.host.state, clear, false, alias) {
+                    Some((t, aliased_rt)) => (Some(t), aliased_rt),
+                    None => (None, false),
+                }
+            }
+            None => (host_texture(&r.desc.from_level(base), r.host.state, clear), false),
         };
         let Some(texture) = texture else {
             // One that only waits for a place in a block
@@ -1647,22 +1731,31 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
             return None;
         };
-        let twin = twin_texture(&r.desc, &texture);
-        // One line per depth texture with unordered access: its address is
-        // the one target dumps and the captured frame's list of commands
-        // name.
-        if r.desc.flags & 6 == 6 {
-            tracing::info!(
-                resource = ?this,
-                desc = ?r.desc,
-                twin = twin.is_some(),
-                "depth texture with unordered access"
-            );
-        }
+        // Lazy depth-UAV twins only with aliasing on: otherwise every depth
+        // texture gets its eager twin here, as before.
+        let twin = if crate::alias_rt::on() {
+            r.host.twin_tried.store(false, Relaxed);
+            None
+        } else {
+            let twin = twin_texture(&r.desc, &texture);
+            // One line per depth texture with unordered access: its address is
+            // the one target dumps and the captured frame's list of commands
+            // name.
+            if r.desc.flags & 6 == 6 {
+                tracing::info!(
+                    resource = ?this,
+                    desc = ?r.desc,
+                    twin = twin.is_some(),
+                    "depth texture with unordered access"
+                );
+            }
+            twin
+        };
         let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
-        let mut host = match tiled {
-            Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
-            None => HostTexture::new(texture, state),
+        let mut host = match (tiled, aliased_rt) {
+            (Some(tiled), _) => HostTexture::new_tiled(texture, state, tiled),
+            (None, true) => HostTexture::new_aliased_rt(texture, state),
+            (None, false) => HostTexture::new(texture, state),
         };
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
@@ -1904,11 +1997,15 @@ fn targets_most() -> u64 {
     })
 }
 
-/// Every host texture's bytes less those of the copies the title fills.
+/// Every host texture's bytes less those of the copies the title fills, plus
+/// the physical heap bytes held by aliased transient targets.
 #[cfg(windows)]
 fn targets_now() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
-    HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed))
+    HOST_TEXTURES[1]
+        .load(Relaxed)
+        .saturating_sub(KINDS[1].load(Relaxed))
+        .saturating_add(crate::alias_rt::allocated_bytes())
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
@@ -2360,6 +2457,59 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
+    // Every 5 s with aliasing on, also reclaim placed render targets / UAVs
+    // whose title memory has been unmapped and which have been idle and
+    // unreferenced for 30 s. The physical pages they aliased go with them.
+    if crate::alias_rt::on() {
+        static NEXT_DEAD_RT_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now_ms = crate::host::now_ms();
+        let next_rt = NEXT_DEAD_RT_SWEEP.load(Relaxed);
+        if now_ms >= next_rt
+            && NEXT_DEAD_RT_SWEEP.compare_exchange(next_rt, now_ms.saturating_add(5_000), Relaxed, Relaxed).is_ok()
+        {
+            let mut dead_rts = 0u64;
+            let mut dead_bytes = 0u64;
+            for &at in all.iter() {
+                // SAFETY: table lock `all` is held.
+                let r = unsafe { &*(at as *const Resource) };
+                let used = r.host.used.load(Relaxed);
+                if used == 0
+                    || fills(&r.desc)
+                    || !r.host.placed.load(Relaxed)
+                    || !crate::host::long_ago(used, 30_000, 60)
+                    || crate::texture::committed(r.data().cast_const(), 1)
+                {
+                    continue;
+                }
+                let gone = {
+                    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                    let idle = made.as_ref().is_some_and(|(host, _)| {
+                        crate::host::long_ago(r.host.used.load(Relaxed), 30_000, 60)
+                            && std::sync::Arc::strong_count(host) == 1
+                            && crate::host::references(&host.texture) == 1
+                    });
+                    if idle {
+                        r.host.used.store(0, Relaxed);
+                        r.host.twin_tried.store(false, Relaxed);
+                        made.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some((host, twin)) = gone {
+                    dead_rts += 1;
+                    dead_bytes += host.bytes;
+                    crate::host::retire(host);
+                    if let Some(twin) = twin {
+                        crate::host::retire(twin);
+                    }
+                }
+            }
+            if dead_rts > 0 {
+                tracing::info!(dead_rts, freed_mb = dead_bytes >> 20, "alias_rt: reclaimed unmapped idle render targets");
+            }
+        }
+    }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -2536,6 +2686,34 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            aliased_rt: false,
+        }
+    }
+
+    /// A physical-page aliased transient render target/depth/UAV texture
+    /// (`crate::alias_rt`): physical heap bytes are tracked in `alias_rt`, so
+    /// individual aliases are counted as 0 bytes in `HOST_TEXTURES[1]`.
+    fn new_aliased_rt(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        state: u32,
+    ) -> HostTexture {
+        use std::sync::atomic::Ordering::Relaxed;
+        HOST_TEXTURES[0].fetch_add(1, Relaxed);
+        // SAFETY: a live texture.
+        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        HostTexture {
+            texture,
+            state: std::sync::atomic::AtomicU32::new(state),
+            bytes: 0,
+            filled: false,
+            tiled: None,
+            base: 0,
+            serial: SERIAL.fetch_add(1, Relaxed) + 1,
+            grown: Default::default(),
+            holds: Default::default(),
+            ahead: crate::texture::ahead::fresh(),
+            flags,
+            aliased_rt: true,
         }
     }
 
@@ -2561,6 +2739,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            aliased_rt: false,
         }
     }
 }
@@ -2650,7 +2829,7 @@ fn host_texture(
     state: u32,
     clear: *const c_void,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false)
+    host_texture_as(desc, state, clear, false, None).map(|(t, _)| t)
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
@@ -2661,7 +2840,8 @@ fn host_texture_as(
     state: u32,
     clear: *const c_void,
     reserved: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    alias: Option<(usize, u64)>,
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -2734,13 +2914,34 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some(t);
+        return Some((t, false));
     }
     // No block has a place for it and the card has no room for a new one
     // (`crate::pool::gate`), and it can wait: not made with memory of its own
     // either, which would be the card's memory all the same.
     if crate::pool::waits() {
         return None;
+    }
+    // Physical-page transient RT/DS/UAV aliasing (`crate::alias_rt`): mirror
+    // the title's XMemMapPhysicalPages aliasing onto shared Tier-2 heap tiles.
+    if !reserved
+        && !fills(desc)
+        && let Some((addr, xbox_bytes)) = alias
+    {
+        let initial_state = D3D12_RESOURCE_STATES(
+            crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
+        );
+        // SAFETY: `d` has PC layout matching `D3D12_RESOURCE_DESC`; `clear_value` matches `D3D12_CLEAR_VALUE`.
+        let d3d_desc = unsafe { &*(&raw const d).cast::<D3D12_RESOURCE_DESC>() };
+        let d3d_clear = clear_value
+            .as_ref()
+            .map(|v| unsafe { &*std::ptr::from_ref(v).cast::<D3D12_CLEAR_VALUE>() });
+        if let Some(t) = crate::alias_rt::try_create(host, d3d_desc, initial_state, d3d_clear, addr, xbox_bytes) {
+            crate::host::name(&t, || {
+                format!("aliased RT {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
+            });
+            return Some((t, true));
+        }
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
@@ -2792,7 +2993,7 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    texture
+    texture.map(|t| (t, false))
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -2935,6 +3136,7 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            twin_tried: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
