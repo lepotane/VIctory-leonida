@@ -7,6 +7,13 @@
 //! returns `None` before it touches the device, and the bridge entry points are
 //! no-ops.
 //!
+//! Three A/B isolation switches can disable one activation-time path each for
+//! fault isolation, all likewise opt-in with the exact string `"1"` and OFF by
+//! default: `VICTORY_DXR_NO_CROSS_QUEUE` skips the compute fence path,
+//! `VICTORY_DXR_NO_RTAS_SRV` restores the descriptor paths from before native
+//! acceleration structures, and `VICTORY_DXR_NO_EMPTY_TLAS` skips the one-time
+//! empty-structure build. None of them disables the direct-queue flow.
+//!
 //! Thread isolation: prebuild queries, result/scratch allocation, arena reads
 //! and every `BuildRaytracingAccelerationStructure` call happen only on the
 //! submission thread, which claims [`GATE`] once. `VICTORY_THIN` recording and
@@ -110,6 +117,46 @@ pub fn suppress_builder() -> bool {
     *ON.get_or_init(|| {
         requested() && enabled_by(std::env::var_os("VICTORY_DXR_SUPPRESS_BUILDER").as_deref())
     })
+}
+
+/// Parses one A/B isolation switch. The name is part of the signature so the
+/// unit test can check both the variable mapping and the rule: only the exact
+/// string `"1"` enables a switch, never a bare presence or `"true"`/`"01"`.
+fn ab_switch_value(name: &str, value: Option<&OsStr>) -> bool {
+    match name {
+        "VICTORY_DXR_NO_CROSS_QUEUE"
+        | "VICTORY_DXR_NO_RTAS_SRV"
+        | "VICTORY_DXR_NO_EMPTY_TLAS" => enabled_by(value),
+        _ => false,
+    }
+}
+
+/// Reads an A/B isolation switch from the environment, cached for the process
+/// lifetime. An unknown name is never enabled.
+fn ab_switch(name: &str) -> bool {
+    ab_switch_value(name, std::env::var_os(name).as_deref())
+}
+
+/// Skips creating and using the compute-side cross-queue fence path. The
+/// direct queue, its command lists and its fences are untouched.
+fn no_cross_queue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| ab_switch("VICTORY_DXR_NO_CROSS_QUEUE"))
+}
+
+/// Skips the host-side RTAS SRV rewrites. The descriptor layer then behaves as
+/// it did before native structures were wired in; the guest VA still reaches
+/// shaders through the view-address table.
+pub(crate) fn no_rtas_srv() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| ab_switch("VICTORY_DXR_NO_RTAS_SRV"))
+}
+
+/// Skips the one-time empty-TLAS build at activation. The runtime still
+/// activates, but [`empty_tlas_srv`] then reports no permanent structure.
+fn no_empty_tlas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| ab_switch("VICTORY_DXR_NO_EMPTY_TLAS"))
 }
 
 /// Default number of consecutive in-place refits before a clean rebuild.
@@ -2511,7 +2558,9 @@ fn make_cross_queue(device: &ID3D12Device) -> Option<CrossQueue> {
 
 /// Activates the runtime on the real host device and builds one permanent
 /// zero-instance TLAS used for null acceleration-structure SRVs. Called once
-/// from host creation, before recording threads exist.
+/// from host creation, before recording threads exist. The A/B switches may
+/// skip the empty-structure build and/or the cross-queue creation; the direct
+/// queue path is never skipped.
 pub(crate) fn activate(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> bool {
     if !requested() {
         return false;
@@ -2526,68 +2575,86 @@ pub(crate) fn activate(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> boo
         return false;
     };
     // A valid, empty TLAS keeps a null RTAS SRV from being a null GPU VA.
-    let built = (|| -> Result<(u64, ID3D12Resource), String> {
-        // SAFETY: fresh command objects created from the live host device.
-        let allocator = unsafe {
-            device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT)
-        }
-        .map_err(err)?;
-        let list: ID3D12GraphicsCommandList = unsafe {
-            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
-        }
-        .map_err(err)?;
-        let list4 = list.cast::<ID3D12GraphicsCommandList4>().map_err(err)?;
-        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
-            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
-            NumDescs: 0,
-            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
-                InstanceDescs: 0,
-            },
-        };
-        let as_ = core.build_inner(&list4, &inputs)?;
-        // SAFETY: the list has one complete build and is not recording.
-        unsafe { list4.Close() }.map_err(err)?;
-        // SAFETY: a closed list and a live queue; the fence is waited on here.
-        unsafe {
-            queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
-            let fence = device
-                .CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)
-                .map_err(err)?;
-            queue.Signal(&fence, 1).map_err(err)?;
-            let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None)
-                .map_err(err)?;
-            let wait_res = fence.SetEventOnCompletion(1, event).map_err(err);
-            if wait_res.is_ok() {
-                windows::Win32::System::Threading::WaitForSingleObject(
-                    event,
-                    windows::Win32::System::Threading::INFINITE,
-                );
+    // VICTORY_DXR_NO_EMPTY_TLAS=1 skips only this build: the runtime still
+    // activates, and `empty_tlas_srv` then reports no structure.
+    let empty = if no_empty_tlas() {
+        None
+    } else {
+        match (|| -> Result<(u64, ID3D12Resource), String> {
+            // SAFETY: fresh command objects created from the live host device.
+            let allocator = unsafe {
+                device.CreateCommandAllocator::<ID3D12CommandAllocator>(
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                )
             }
-            let _ = CloseHandle(event);
-            wait_res?;
+            .map_err(err)?;
+            let list: ID3D12GraphicsCommandList = unsafe {
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+            }
+            .map_err(err)?;
+            let list4 = list.cast::<ID3D12GraphicsCommandList4>().map_err(err)?;
+            let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+                Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+                NumDescs: 0,
+                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                    InstanceDescs: 0,
+                },
+            };
+            let as_ = core.build_inner(&list4, &inputs)?;
+            // SAFETY: the list has one complete build and is not recording.
+            unsafe { list4.Close() }.map_err(err)?;
+            // SAFETY: a closed list and a live queue; the fence is waited on here.
+            unsafe {
+                queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
+                let fence = device
+                    .CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)
+                    .map_err(err)?;
+                queue.Signal(&fence, 1).map_err(err)?;
+                let event =
+                    windows::Win32::System::Threading::CreateEventW(None, false, false, None)
+                        .map_err(err)?;
+                let wait_res = fence.SetEventOnCompletion(1, event).map_err(err);
+                if wait_res.is_ok() {
+                    windows::Win32::System::Threading::WaitForSingleObject(
+                        event,
+                        windows::Win32::System::Threading::INFINITE,
+                    );
+                }
+                let _ = CloseHandle(event);
+                wait_res?;
+            }
+            let (va, _bytes, resource) = as_.result_parts();
+            Ok((va, resource))
+        })() {
+            Ok(pair) => Some(pair),
+            Err(e) => {
+                tracing::warn!(error = %e, "dxr: the empty structure could not be built");
+                return false;
+            }
         }
-        let (va, _bytes, resource) = as_.result_parts();
-        Ok((va, resource))
-    })();
-    match built {
-        Ok((va, resource)) => {
-            state.empty = Some((va, resource));
-            state.core = Some(core);
-            state.cross_queue = make_cross_queue(device);
-            tracing::info!(
-                tier = D3D12_RAYTRACING_TIER_1_1.0,
-                empty_tlas = format_args!("{va:#x}"),
-                "dxr: native acceleration-structure runtime active (VICTORY_DXR)"
-            );
-            true
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "dxr: the empty structure could not be built");
-            false
-        }
+    };
+    if let Some((va, resource)) = empty {
+        state.empty = Some((va, resource));
     }
+    state.core = Some(core);
+    if !no_cross_queue() {
+        state.cross_queue = make_cross_queue(device);
+    }
+    match state.empty.as_ref() {
+        Some((va, _)) => tracing::info!(
+            tier = D3D12_RAYTRACING_TIER_1_1.0,
+            empty_tlas = format_args!("{va:#x}"),
+            "dxr: native acceleration-structure runtime active (VICTORY_DXR)"
+        ),
+        None => tracing::info!(
+            tier = D3D12_RAYTRACING_TIER_1_1.0,
+            empty_tlas = "skipped (VICTORY_DXR_NO_EMPTY_TLAS)",
+            "dxr: native acceleration-structure runtime active (VICTORY_DXR)"
+        ),
+    }
+    true
 }
 
 /// Host frame line: the counts are reset every time they are logged. The line
@@ -4289,9 +4356,10 @@ pub(crate) fn record_submission(
 }
 
 /// Runs the direct → compute → direct fence sequence after a submission. With
-/// the switch off no queue, fence or list is touched.
+/// DXR off, or with `VICTORY_DXR_NO_CROSS_QUEUE=1`, no compute queue, fence or
+/// list is touched; the direct queue keeps its own flow either way.
 pub(crate) fn cross_queue_sync(direct: &ID3D12CommandQueue) {
-    if !enabled() {
+    if !enabled() || no_cross_queue() {
         return;
     }
     let mut guard = lock_runtime();
@@ -4538,9 +4606,37 @@ mod tests {
     }
 
     #[test]
+    fn ab_switches_only_open_on_the_exact_value_one() {
+        for name in [
+            "VICTORY_DXR_NO_CROSS_QUEUE",
+            "VICTORY_DXR_NO_RTAS_SRV",
+            "VICTORY_DXR_NO_EMPTY_TLAS",
+        ] {
+            assert!(ab_switch_value(name, Some(OsStr::new("1"))), "{name}");
+            for off in [
+                None,
+                Some(OsStr::new("")),
+                Some(OsStr::new("0")),
+                Some(OsStr::new("true")),
+                Some(OsStr::new("01")),
+                Some(OsStr::new("2")),
+            ] {
+                assert!(!ab_switch_value(name, off), "{name}={off:?} must stay off");
+            }
+        }
+        assert!(!ab_switch_value(
+            "VICTORY_DXR_UNKNOWN_SWITCH",
+            Some(OsStr::new("1"))
+        ));
+    }
+
+    #[test]
     fn switches_are_off_in_the_test_process() {
         assert!(!requested(), "the test process must not opt in");
         assert!(!suppress_builder(), "dual-run is the default");
+        assert!(!no_cross_queue(), "cross-queue path is on by default");
+        assert!(!no_rtas_srv(), "RTAS descriptor paths are on by default");
+        assert!(!no_empty_tlas(), "empty TLAS build is on by default");
         assert!(!enabled(), "no device is queried when the switch is off");
         assert!(tlas_srv(0x1000).is_none());
         assert!(empty_tlas_srv().is_none());
