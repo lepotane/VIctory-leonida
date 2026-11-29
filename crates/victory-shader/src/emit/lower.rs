@@ -1801,6 +1801,15 @@ impl<'a> Lower<'a> {
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
+            if std::env::var_os("VICTORY_WAVE_WHY").is_some() && x.native.wave64 {
+                eprintln!(
+                    "WAVE-LDS wave={wave} group={group} lds={} split_lds={split_lds} lds_meet={} exchange={} local={}",
+                    s.lds_dwords,
+                    lds_meet.is_some(),
+                    exchange.is_some(),
+                    LOCAL_WAVES.get()
+                );
+            }
         }
         // The title's barriers a thread of the group may never reach, which
         // leaves the others waiting on the host: those in blocks some lanes
@@ -12620,23 +12629,13 @@ impl<'a> Lower<'a> {
                         && coords == 2
                         && spatial == 2
                     {
-                        // The host's gather has no level: it read level 0
-                        // where the title names one (the depth pyramid its
-                        // occlusion tests read: most of the world was
-                        // culled against the wrong depths). The four texels
-                        // are read at the level instead, in the gather's
-                        // order: (u0,v1) (u1,v1) (u1,v0) (u0,v0).
-                        // With an offset too (`image_gather4_l_o`): the
-                        // offset is in texels of that level.
-                        // The title's meshlet culling takes a 4x4 block of
-                        // the pyramid as one gather and three offset ones
-                        // ((2,0), (0,2), (2,2)); the three read level 0,
-                        // two texels beside the first one's place, so a
-                        // meshlet three or four texels wide was tested
-                        // against a quarter of what it covers.
-                        // shortcut: the level is rounded to a whole one and
-                        // coordinates past the edge are clamped, whatever
-                        // the sampler says.
+                        // The host gather has no level: it read level 0 where the title named one
+                        // (occlusion against the wrong depth pyramid). Read the four texels at
+                        // the named level in gather order (u0,v1) (u1,v1) (u1,v0) (u0,v0), with
+                        // `image_gather4_l_o` offsets in texels of that level. Meshlet culling's
+                        // 4x4 gather plus three offsets ((2,0),(0,2),(2,2)) otherwise reads level
+                        // 0 beside the first texel. Round the level to a whole one and clamp the
+                        // coordinates, whatever the sampler says.
                         let lod = addr_packed(self, coord_base, coords)?;
                         let lod = to_float(self, lod);
                         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);

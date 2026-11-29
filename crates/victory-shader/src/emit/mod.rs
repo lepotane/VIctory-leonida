@@ -946,10 +946,11 @@ fn emit_once(
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        let digest_hex: String = c.digest.iter().map(|b| format!("{b:02x}")).collect();
         let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
             if why {
                 match r {
-                    Ok((_, wave)) => eprintln!("WAVE64-RETRY {what}: wave {wave:?}"),
+                    Ok((_, wave)) => eprintln!("WAVE64-RETRY {what}: wave {wave:?} digest {digest_hex}"),
                     Err(e) => eprintln!("WAVE64-RETRY {what}: {e}"),
                 }
             }
@@ -957,13 +958,24 @@ fn emit_once(
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
-        let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
+        // `VICTORY_WAVE_NOLOCAL_DIGESTS=<hex>,<hex>`: no local-wave forms for those containers.
+        let listed = |var: &str| {
+            std::env::var(var).is_ok_and(|v| v.split(',').any(|d| d.trim().eq_ignore_ascii_case(&digest_hex)))
+        };
+        let no_local = listed("VICTORY_WAVE_NOLOCAL_DIGESTS");
+        let local_on = !no_local && std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
         // Where the wave operations are the allocation idiom
         // ([`lower::wave_local`]) that is exact. Other programs are taken
         // the same way last of all, each half-wave giving its own results
         // (approximate: a tile-wide result becomes two half-tile ones);
         // `VICTORY_WAVE_LOCAL=idiom` refuses those instead.
-        let strict = std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom");
+        // `VICTORY_WAVE_STRICT_DIGESTS=<hex>,<hex>`: as `VICTORY_WAVE_LOCAL=idiom`, for
+        // those containers (DXBC digest, 32 hex digits, printed by `VICTORY_WAVE_WHY`) only.
+        if why {
+            eprintln!("WAVE64-DIGEST {digest_hex}");
+        }
+        let strict =
+            std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom") || listed("VICTORY_WAVE_STRICT_DIGESTS");
         let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
             Ok(()) => true,
             Err((offset, what)) => {
@@ -1011,6 +1023,16 @@ fn emit_once(
             };
             Some((p, st, io, res))
         };
+        // `VICTORY_WAVE_IDIOM_FIRST=1`: where the wave operations are only the allocation
+        // idiom, each host wave on its own before any form that exchanges lane masks between
+        // the halves (to compare the two exact forms, e.g. for tile-list builders).
+        if local_on && std::env::var_os("VICTORY_WAVE_IDIOM_FIRST").is_some_and(|v| v == "1") && idiom(p, st) {
+            let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+            report("local waves (idiom), first", &local);
+            if done(&local) {
+                return local.map(|(shader, _)| shader);
+            }
+        }
         let forms = [
             ("without early-outs", form("without early-outs", ir::without_early_outs(p))),
             ("without skips", form("without skips", ir::without_skips(p, false))),

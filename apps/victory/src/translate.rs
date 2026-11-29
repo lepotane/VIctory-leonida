@@ -430,6 +430,10 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                             if !lock(&seen).insert(hash) {
                                 continue;
                             }
+                            if std::env::var_os("VICTORY_WAVE_WHY").is_some() && bytes.len() >= 20 && &bytes[..4] == b"DXBC" {
+                                let d: String = bytes[4..20].iter().map(|b| format!("{b:02x}")).collect();
+                                println!("HASH-DIGEST {} {d}", &hash.to_hex()[..16]);
+                            }
                             match victory_hle::modules::d3d12x::precompile(&bytes) {
                                 Ok(_) => {
                                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
