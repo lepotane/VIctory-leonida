@@ -1111,7 +1111,18 @@ pub(crate) fn relay() -> bool {
     // The crate's own tests run without it unless they ask: several of
     // them look at title memory right after a submission, which the
     // relay's landing thread may still be writing.
-    *ON.get_or_init(|| std::env::var("VICTORY_RELAY").map_or(!cfg!(test), |v| v == "1" || v == "2") && !keeps())
+    *ON.get_or_init(|| {
+        let explicit = std::env::var("VICTORY_RELAY");
+        // RDNA 2 cards lose the device a minute or two in with the relay
+        // (RX 6950 XT, RX 6750 XT); RDNA 4 runs with it at about twice the
+        // frame rate. Only the default follows the card; an explicit
+        // VICTORY_RELAY is never overridden.
+        if explicit.is_err() && crate::host::old_amd() {
+            tracing::warn!("relay off by default on AMD cards of RDNA 2 and older (set VICTORY_RELAY=2 to override)");
+            return false;
+        }
+        explicit.map_or(!cfg!(test), |v| v == "1" || v == "2") && !keeps()
+    })
 }
 
 /// The submission being prepared (its number among those started): what

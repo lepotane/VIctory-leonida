@@ -3839,7 +3839,7 @@ impl<'a> Lower<'a> {
     /// another block.
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
-    fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
+    fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool, bytes: u32) -> (V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
@@ -3870,8 +3870,8 @@ impl<'a> Lower<'a> {
         );
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
         let (number, start) = (self.as_int(copy), self.as_int(start));
-        let mask = k(self, !MEMORY_READ_ONLY);
-        let copy = self.s.m.bin(c, Bin::And, number, mask);
+        let writable = k(self, !MEMORY_READ_ONLY);
+        let copy = self.s.m.bin(c, Bin::And, number, writable);
         // A page without a copy: its number, at a place by the number. In a
         // branch: the notes lie in the PC's memory, and a store there with
         // every node of every ray would be most of what a trace does.
@@ -3914,6 +3914,62 @@ impl<'a> Lower<'a> {
         // refit climbs from children to parents): globally coherent.
         let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
         let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
+        if store && bytes > 1 {
+            // Resolve the last byte in the page table: offsetting the first
+            // page's entry wrapped at 256 MiB and 4 GiB.
+            let c = self.cur;
+            let last = k(self, bytes - 1);
+            let end_lo = self.s.m.bin(c, Bin::Add, lo, last);
+            let carry = self.s.m.cmp(c, pred::IULT, end_lo, lo);
+            let carry = self.s.m.cast(c, Cast::ZExt, carry, i32t);
+            let end_hi = self.s.m.bin(c, Bin::Add, hi, carry);
+            let a = self.s.m.bin(c, Bin::LShr, lo, k16);
+            let b = self.s.m.bin(c, Bin::LShr, end_lo, k16);
+            let pages_last = k(self, MEMORY_PAGES - 1);
+            let faults_last = k(self, MEMORY_FAULTS - 1);
+            let crossed = self.s.m.cmp(c, pred::NE, a, b);
+            let mut cross = crossed;
+            if let Some(g) = guard {
+                cross = self.s.m.bin(c, Bin::And, cross, g);
+            }
+            let at = self.begin_guarded(Some(cross));
+            let c = self.cur;
+            let low = self.s.m.bin(c, Bin::LShr, end_lo, k16);
+            let high = self.s.m.bin(c, Bin::And, end_hi, k8);
+            let high = self.s.m.bin(c, Bin::Shl, high, k16);
+            let page = self.s.m.bin(c, Bin::Or, low, high);
+            let page = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[page, pages_last]);
+            self.s.m.tag(page, Tag::Clamp);
+            let addr = self.s.m.bin(c, Bin::Shl, page, k3);
+            let entry = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                res,
+                139,
+                &[directory, addr, iu, both, align],
+            );
+            let copy = self.s.m.extract(c, entry, 0);
+            let number = self.as_int(copy);
+            let marked = self.s.m.bin(c, Bin::And, number, writable);
+            let missing = self.s.m.cmp(c, pred::EQ, marked, zero);
+            let noting = self.begin_guarded(Some(missing));
+            let c = self.cur;
+            let place = self.s.m.bin(c, Bin::URem, page, faults_last);
+            let place = self.s.m.bin(c, Bin::Add, place, one);
+            let place = self.s.m.bin(c, Bin::Shl, place, k2);
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[faults, place, iu, page, iu, iu, iu, mask, align],
+            );
+            self.end_guarded(noting, &[]);
+            self.end_guarded(at, &[]);
+        }
+        let c = self.cur;
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -3970,7 +4026,9 @@ impl<'a> Lower<'a> {
             sum = self.s.m.select(c, near, sum, zero);
             hi = self.s.m.select(c, near, hi, zero);
         }
-        let (h, byte) = self.memory(sum, hi, guard, store);
+        // A root view's access is taken not to cross the end of a host copy
+        // (the builder's records lie on their size), so one page is enough.
+        let (h, byte) = self.memory(sum, hi, guard, store, 1);
         self.root_copy = Some(h);
         Some((h, byte))
     }
@@ -4020,7 +4078,7 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard, false);
+            let (h, byte) = self.memory(lo, hi, guard, false, 4 * u32::from(n));
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -4042,7 +4100,7 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
-            let (h, byte) = self.memory(lo, hi, guard, true);
+            let (h, byte) = self.memory(lo, hi, guard, true, 4 * u32::from(n));
             let mut args = vec![h, byte, iu];
             args.extend(&vals);
             args.resize(3 + 4, iu);
@@ -4069,7 +4127,7 @@ impl<'a> Lower<'a> {
             Some(x) => self.i32_of(x)?,
             None => self.s.m.i32(0),
         };
-        let (h, byte) = self.memory(lo, hi, guard, true);
+        let (h, byte) = self.memory(lo, hi, guard, true, 4);
         let c = self.cur;
         // DXIL's atomic operations: add 0, and 1, or 2, xor 3, signed
         // minimum 4 and maximum 5, unsigned 6 and 7, exchange 8.
@@ -4204,7 +4262,7 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory(lo, hi, None, false);
+            let (h, byte) = self.memory(lo, hi, None, false, 4 * u32::from(n));
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -14289,6 +14347,22 @@ mod tests {
             prims: vec![],
             mesh_stride: 0,
         })
+    }
+
+    /// Last byte of a write at `hi:lo`, and whether it left its 64 KiB page.
+    fn write_last_byte(lo: u32, hi: u32, bytes: u32) -> (u32, u32, bool) {
+        let end = u64::from(lo) + u64::from(bytes - 1);
+        let end_lo = end as u32;
+        let end_hi = (u64::from(hi) + (end >> 32)) as u32 & 0xFF;
+        (end_lo, end_hi, (lo >> 16) != (end_lo >> 16))
+    }
+
+    #[test]
+    fn a_straddling_write_resolves_its_last_byte_in_64_bits() {
+        assert_eq!(write_last_byte(0xFFFF_FFF8, 1, 16), (7, 2, true));
+        assert_eq!(write_last_byte(0x0FFF_FFF8, 1, 16), (0x1000_0007, 1, true));
+        assert_eq!(write_last_byte(0x0000_FF00, 1, 16), (0x0000_FF0F, 1, false));
+        assert_eq!(write_last_byte(0x0000_FFF0, 1, 1), (0x0000_FFF0, 1, false));
     }
 
     /// Root parameter `slot` in user SGPRs from `user_data` on.

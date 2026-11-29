@@ -283,14 +283,29 @@ fn widest(amd: bool) -> u32 {
 
 /// Whether `device` is an AMD card's.
 pub(crate) fn amd(device: &ID3D12Device) -> bool {
+    amd_device(device).is_some()
+}
+
+/// The PCI device id of `device`'s adapter, when it is an AMD card.
+pub(crate) fn amd_device(device: &ID3D12Device) -> Option<u32> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.
     unsafe {
         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
             .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.VendorId == 0x1002)
+            .ok()
+            .filter(|d| d.VendorId == 0x1002)
+            .map(|d| d.DeviceId)
     }
+}
+
+/// Whether an AMD card with PCI device id `id` is RDNA 2 or older: the
+/// discrete Navi 1x/2x ids 0x7310 to 0x743f, and the RDNA 2 APUs (Van Gogh,
+/// Rembrandt, Raphael, Mendocino). RDNA 3 (Navi 31, 0x744c) and RDNA 4
+/// (Navi 48, 0x7550) are not.
+pub(crate) fn amd_rdna2_or_older(id: u32) -> bool {
+    (id < 0x7440 && !matches!(id, 0x1500..=0x15ff | 0x1900..=0x19ff)) || matches!(id, 0x1506 | 0x163f | 0x164e | 0x1681)
 }
 
 /// Whether a record that does not fit in what is left of its list's budget
@@ -636,6 +651,18 @@ pub(crate) mod tests {
     use windows::Win32::Graphics::Dxgi::*;
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::Interface;
+
+    /// The relay is defaulted off only on RDNA 2 and older AMD cards; RDNA 4
+    /// and NVIDIA are untouched. An explicit `VICTORY_RELAY` always wins.
+    #[test]
+    fn rdna2_cards_are_told_from_later_ones() {
+        for id in [0x73a5, 0x73df, 0x73ff, 0x731f, 0x1681] {
+            assert!(amd_rdna2_or_older(id), "{id:#x}");
+        }
+        for id in [0x744c, 0x7480, 0x7550, 0x7590, 0x15bf] {
+            assert!(!amd_rdna2_or_older(id), "{id:#x}");
+        }
+    }
 
     const WORKER_CS: &str = r#"
 #define RS "UAV(u0)"

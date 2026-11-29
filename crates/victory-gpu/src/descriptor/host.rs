@@ -4388,6 +4388,19 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         format.0 = linear as i32;
     }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
+    // A typed unordered view in a format the host cannot store to (the
+    // title's B5G5R5A1_UNORM on NVIDIA) removes the device when it is made,
+    // also in the texture's own format: leave the slot null and drop the
+    // writes rather than lose the device. Check the format the view is made
+    // in: the textured resource's own unless it is typeless and the title
+    // asks for a typed view of its family.
+    if unordered
+        && let Some(typed) = unordered_format(view, own, typeless)
+        && !typed_store(typed)
+    {
+        once!(view = typed, own, "an unordered view in a format the host cannot store");
+        return false;
+    }
     if view == 0 {
         return !typeless;
     }
@@ -4409,6 +4422,49 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         *format = d.Format;
     }
     true
+}
+
+/// The format an unordered view is actually made in, for the store check.
+/// `None`: a typeless resource seen through its own typeless format has no
+/// typed view to check. A typed view of a typeless resource takes the
+/// requested format; any other takes the resource's own.
+fn unordered_format(view: u32, own: u32, typeless: bool) -> Option<u32> {
+    if view == 0 && typeless {
+        None
+    } else if view == 0 || (!typeless && view != own) {
+        Some(own)
+    } else {
+        Some(view)
+    }
+}
+
+/// Whether the host stores to typed unordered views of `format`. The query
+/// is cached: it is a device call, and views are made thousands of times a
+/// frame.
+fn typed_store(format: u32) -> bool {
+    static KNOWN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
+        return ok;
+    }
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: DXGI_FORMAT(format as i32),
+        ..Default::default()
+    };
+    let ok = host().is_some_and(|h| {
+        // SAFETY: a plain query into a struct of its size.
+        unsafe {
+            h.device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut support).cast(),
+                size_of_val(&support) as u32,
+            )
+        }
+        .is_ok()
+            && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
+    });
+    known.push((format, ok));
+    ok
 }
 
 /// The title's unordered access view of a depth texture, as a view of the
@@ -5534,6 +5590,19 @@ mod tests {
         assert_eq!(range(1024, 3, 16), None, "not on 16 bytes");
         assert_eq!(range(1024, u64::MAX, 16), None, "no wrap, no clamp back");
         assert_eq!(range(1024, 0, u64::MAX), Some((0, 256)), "the length is cut");
+    }
+
+    /// A typed unordered view is checked in the format the host actually
+    /// makes it in: B5G5R5A1_UNORM (0x38) is refused there whatever the
+    /// title asked for, while a typed view of a typeless resource is checked
+    /// in the requested format.
+    #[test]
+    fn the_unordered_store_check_uses_the_made_format() {
+        assert_eq!(unordered_format(0, 28, false), Some(28));
+        assert_eq!(unordered_format(0, 28, true), None);
+        assert_eq!(unordered_format(0x38, 0x38, false), Some(0x38));
+        assert_eq!(unordered_format(0x38, 28, false), Some(28));
+        assert_eq!(unordered_format(0x38, 28, true), Some(0x38));
     }
 
     /// Why a request was refused or cut, which is what the counters report.

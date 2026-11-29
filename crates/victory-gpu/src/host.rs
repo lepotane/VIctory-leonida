@@ -32,6 +32,15 @@ pub(crate) fn texture_state(state: u32) -> u32 {
     pc_state(state) & !BUFFER_ONLY
 }
 
+/// The host is an AMD card of RDNA 2 or older. The relay is defaulted off
+/// on those cards ([`crate::shadow::relay`]) unless the title asks for it.
+static HOST_IS_OLD_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the relay must be off unless it is named explicitly.
+pub(crate) fn old_amd() -> bool {
+    HOST_IS_OLD_AMD.load(Ordering::Relaxed)
+}
+
 /// Render target views live only until their command is recorded, so a
 /// ring of host descriptors is enough.
 const RTV_RING: u32 = 1024;
@@ -1092,7 +1101,9 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, effective = max_wave, "host wave lanes");
             victory_shader::emit::set_host_max_wave(max_wave);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
-            let amd = crate::indirect::amd(&device);
+            let amd_id = crate::indirect::amd_device(&device);
+            let amd = amd_id.is_some();
+            HOST_IS_OLD_AMD.store(amd_id.is_some_and(crate::indirect::amd_rdna2_or_older), Ordering::Relaxed);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
         // Every translated shader is SM 6.6. Streamline's DLSS needs it too;
@@ -9902,8 +9913,11 @@ fn for_pieces(start: usize, len: usize, step: usize, mut f: impl FnMut(usize, us
 impl Host {
     /// The queue everything of ours runs on, for a call that must go to it
     /// in order with the lists (`crate::tiles`: a texture's levels are
-    /// given memory ahead of the list that uploads them).
+    /// given memory ahead of the list that uploads them). Waits for the
+    /// submit thread first, so `UpdateTileMappings` never races with or
+    /// overtakes pending `ExecuteCommandLists` calls.
     pub(crate) fn queue(&self) -> &ID3D12CommandQueue {
+        crate::queue::before_sync();
         &self.queue
     }
 
