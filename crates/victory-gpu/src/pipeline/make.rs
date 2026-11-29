@@ -779,6 +779,8 @@ mod tests {
                 bvh_input: false,
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                linked: std::sync::Mutex::new(std::collections::HashMap::new()),
             })
         };
         let head = Pending::new(vec![shader(HEAD_BLEND_SHAPE_MAP)], None);

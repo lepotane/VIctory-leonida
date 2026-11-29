@@ -607,7 +607,22 @@ impl HostPipeline {
         // Not from the library if it has static samplers (their places in the
         // driver's table differ between runs: `library::with_static_samplers`).
         let _samplers = super::library::with_static_samplers(!samplers.is_empty());
+        // A mesh program with outputs past 32 KiB and its pixel shader,
+        // translated for each other; otherwise the stages' own code.
+        // Based-on: ZigZagBoi1-ScarlettPort@968e169bea091a9cbab3ceec0d65ed3419fdb358
+        let linked = match (mesh, stages.get(1)) {
+            (Some(_), Some((ps, _))) => stages[0].0.linked_dxil(ps),
+            _ => None,
+        };
         let code = |i: usize| {
+            if let Some(l) = &linked
+                && let Some(dxil) = [&l.mesh, &l.pixel].get(i)
+            {
+                return D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: dxil.as_ptr().cast(),
+                    BytecodeLength: dxil.len(),
+                };
+            }
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {

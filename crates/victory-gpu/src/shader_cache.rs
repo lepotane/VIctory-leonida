@@ -142,6 +142,29 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     }
 }
 
+/// The translation of a container for a pixel shader it is linked with. The
+/// cache key is a tag, the mesh container's length and both containers; the
+/// pair is recovered before the translator sees it.
+/// Based-on: ZigZagBoi1-ScarlettPort@968e169bea091a9cbab3ceec0d65ed3419fdb358
+pub(crate) fn host_shader_for_pixel(container: &[u8], pixel: &[u8]) -> Result<HostShader, String> {
+    const TAG: &[u8] = b"for pixel\0";
+    let mut pair = TAG.to_vec();
+    pair.extend_from_slice(&(container.len() as u64).to_le_bytes());
+    pair.extend_from_slice(container);
+    pair.extend_from_slice(pixel);
+    let translate = |input: &[u8]| {
+        let rest = input.strip_prefix(TAG).ok_or("not a pair")?;
+        let (len, rest) = rest.split_at_checked(8).ok_or("not a pair")?;
+        let len = u64::from_le_bytes(len.try_into().map_err(|_| "not a pair")?) as usize;
+        let (ms, ps) = rest.split_at_checked(len).ok_or("not a pair")?;
+        victory_shader::emit::translate_for_pixel(ms, ps).map_err(|e| e.to_string())
+    };
+    match CACHE.get() {
+        Some(cache) => cached(cache, &build(), &pair, translate),
+        None => translate(&pair),
+    }
+}
+
 /// The cache entry's converter: the build and the container in, the
 /// encoded translation out. `ran` tells a miss from a hit.
 struct Translate<F> {

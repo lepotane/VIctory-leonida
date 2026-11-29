@@ -740,6 +740,97 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+// Based-on: ZigZagBoi1-ScarlettPort@968e169bea091a9cbab3ceec0d65ed3419fdb358
+thread_local! {
+    /// The pixel shader's inputs while a paired translation is running.
+    static LINKED_PIXEL_READS: std::cell::RefCell<Option<Vec<PixelInput>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The inputs of the pixel shader a mesh program is translated for, if it is.
+pub(crate) fn pixel_reads() -> Option<Vec<PixelInput>> {
+    LINKED_PIXEL_READS.with(|r| r.borrow().clone())
+}
+
+/// An input of a linked pixel shader. `read` has one bit per component of the
+/// row that the shader's code actually uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PixelInput {
+    pub name: String,
+    pub index: u32,
+    pub read: u8,
+}
+
+/// The `ISG1` of a pixel shader: semantic, index and the components its code
+/// reads. The read-write mask sits next to the declared component mask.
+pub fn pixel_inputs(pixel: &[u8]) -> Result<Vec<PixelInput>, ShaderError> {
+    let c = Container::parse(pixel)?;
+    let part = c
+        .part(FourCC::ISG1)
+        .ok_or(ShaderError::Malformed("a pixel shader without an input signature"))?
+        .data;
+    let elements = signature(part)?;
+    let base = crate::dxbc::u32_at(part, 4)? as usize;
+    elements
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let read = *part
+                .get(base + 32 * i + 25)
+                .ok_or(ShaderError::Malformed("truncated"))?;
+            Ok(PixelInput {
+                name: e.name,
+                index: e.index,
+                read: read & 0xF,
+            })
+        })
+        .collect()
+}
+
+/// [`translate`] for two shaders that the host links into one pipeline. The
+/// mesh program in `container` keeps only the output components `pixel` reads
+/// (and renumbers them in order); `pixel` keeps the same inputs. A program
+/// that already fits, and a translation made without a pixel shader, is
+/// unchanged from [`translate`].
+pub fn translate_for_pixel(container: &[u8], pixel: &[u8]) -> Result<HostShader, ShaderError> {
+    let reads = pixel_inputs(pixel)?;
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LINKED_PIXEL_READS.with(|r| *r.borrow_mut() = None);
+        }
+    }
+    LINKED_PIXEL_READS.with(|r| *r.borrow_mut() = Some(reads));
+    let _restore = Restore;
+    translate(container)
+}
+
+/// The output size of a translated mesh program as the validator measures it
+/// against [`MESH_OUTPUT_LIMIT`]; `None` for a different stage.
+pub fn mesh_output_size(dxil: &[u8]) -> Option<u64> {
+    let c = Container::parse(dxil).ok()?;
+    let psv = c.part(FourCC::PSV0)?.data;
+    // PSV0: size of the runtime info, then the info; stage 13 is mesh.
+    if crate::dxbc::u32_at(psv, 0).ok()? < 48 || *psv.get(4 + 24)? != 13 {
+        return None;
+    }
+    let half = |at: usize| Some(u32::from(u16::from_le_bytes([*psv.get(at)?, *psv.get(at + 1)?])));
+    let (vertices, primitives) = (half(4 + 12)?, half(4 + 14)?);
+    let sig = |fourcc| match c.part(fourcc) {
+        Some(p) => signature(p.data).ok(),
+        None => Some(Vec::new()),
+    };
+    Some(container::mesh_output_bytes(
+        &sig(FourCC::OSG1)?,
+        &sig(FourCC::PSG1)?,
+        vertices,
+        primitives,
+    ))
+}
+
+/// The most a mesh program's outputs may take on the host, in bytes.
+pub const MESH_OUTPUT_LIMIT: u64 = container::MESH_OUTPUT_LIMIT;
+
 /// Brings a console program into the form this host translates where the two differ: on a host
 /// of 32-lane waves the tiled light's list slots are taken one per lane ([`water_tile_slots`]).
 /// [`translate`] does this itself; a caller that parses the container and calls [`emit`] should
@@ -1536,6 +1627,48 @@ mod tests {
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
+
+    #[test]
+    fn pixel_inputs_carry_the_components_read() {
+        use super::container::{SigElement, signature};
+        use crate::{FourCC, dxbc};
+        let element = |name: &str, index, kind, row, col, cols, usage| SigElement {
+            name: name.into(),
+            index,
+            kind,
+            comp: 9,
+            interp: 2,
+            row: Some(row),
+            col,
+            cols,
+            usage,
+            half: false,
+        };
+        let isg1 = signature(
+            &[
+                element("SV_Position", 0, 3, 0, 0, 4, 0b0011),
+                element("TEXCOORD", 3, 0, 2, 0, 4, 0),
+                // usage is relative to col; the read mask is absolute
+                element("TEXCOORD", 1, 0, 1, 2, 2, 0b10),
+            ],
+            true,
+        );
+        let container = dxbc::build(&[(FourCC::ISG1, &isg1)]);
+        let reads: Vec<_> = super::pixel_inputs(&container)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.name, r.index, r.read))
+            .collect();
+        // The part lists rows in register order.
+        assert_eq!(
+            reads,
+            [
+                ("SV_Position".to_owned(), 0, 0b0011),
+                ("TEXCOORD".to_owned(), 1, 0b1000),
+                ("TEXCOORD".to_owned(), 3, 0),
+            ]
+        );
+    }
 
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.

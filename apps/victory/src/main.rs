@@ -157,6 +157,12 @@ enum Command {
         /// `VICTORY_VIEW_LIMIT` to what the run's log says of the host.
         #[arg(long)]
         warm: Option<PathBuf>,
+        /// Translate mesh programs for the pixel shaders they are linked
+        /// with, from a file of mesh/pixel hash pairs (16 hex digits each).
+        /// Reports each pair's output size and validation alone and linked,
+        /// and makes the host pipeline with `--pipelines`. Nothing else is done.
+        #[arg(long)]
+        linked: Option<PathBuf>,
     },
     /// Translate every shader found (as `translate` finds them) into the
     /// shader cache, so that no run has to: a few minutes, once per change
@@ -315,6 +321,7 @@ fn main() -> Result<()> {
             list,
             jobs,
             warm,
+            linked,
         } => {
             // `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
@@ -326,6 +333,9 @@ fn main() -> Result<()> {
             }
             if let Some(file) = warm {
                 return translate::warm(paths, &file, jobs);
+            }
+            if let Some(file) = linked {
+                return translate::linked(paths, &file, validate, pipelines);
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
