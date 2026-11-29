@@ -32,6 +32,7 @@ VICTORY_HOST_WAVE=32 translate --validate
 VICTORY_HOST_WAVE=64 translate --validate
 VICTORY_HOST_WAVE=32 VICTORY_DXR=1 translate --validate
 VICTORY_HOST_WAVE=32 VICTORY_PORT_CBV=1 translate --validate
+VICTORY_HOST_WAVE=32 VICTORY_PORT_RT=1 translate --validate   # opt-in submit path, no shader-table change
 translate --linked <71 pairs> --validate
 cargo build --release --locked        # diagnostics off
 cargo xtask policy
@@ -175,6 +176,23 @@ Live A/B used the same `VICTORY_KEYS`, scene window and final binary, about 187 
 | A2 repeat baseline | both off | `18.5` | `1.1` | `55.7` | `931.0` | `92,806 MB` | `29.18 / 37.21 GB` |
 
 The A2 repeat gives a `18.5-20.1 FPS` baseline spread, so the B/C differences are within run-to-run noise. Activation evidence: `windows in card memory the CPU maps (VICTORY_BAR_SMART_MB): 4 of 512 MB in 2 windows; 0 moved in, 0 out ...` and `renderer port 5 (VICTORY_PORT_CBV=1) per frame: 0 tables' constant buffers read by the card in place ... copied as before: 1-2 not in place`. In this scene the heat-driven moves and the in-place CBV path did not trigger; no demonstrated gain can be claimed. The first A 150 s capture was a single black frame during a scene transition; the A2 repeat and all B/C/D captures showed normal geometry (faces, ground, plane, building surfaces), with no drop or black geometry attributable to the switches. Both packages stay **opt-in, off by default**; port 5 is **NO-GO for a default** because of the small median cost and the missing in-place evidence.
+
+### Wave 13B.4 - renderer port RT and universal cross-vendor shields (opt-in / default guards)
+
+Two packages: `VICTORY_PORT_RT=1` (off by default; `Based-on: avatarmanz-VIctory-7900XTX@84917c34`, `@014d52de`, `DoubleGhosty-cool_fox@f2e5852`) and always-on safety shields (`VIctory-upstream@ea488a9f`, `@e815cef2`, `@842b0cb7`, `Belobug-VIctory-AMD@4eb6cfdf`, `DoubleGhosty-cool_fox@a8850a8`, `@79b07f21`, `@d07db0f`, `ruff-lab@d23d4dca`, `mavis140-mavis-9070xt@2cb49bc9`). The depth-bounds transfer was already present and is covered by its existing unit test; `alias_source` (`219878a0`) was not applicable. All earlier switches are preserved.
+
+All ten gates finished with `EXITCODE=0`: clippy with **0 new warnings** (one transient `from_*` warning removed), shader `356/0`, gpu `511/0` (single-thread run after a known `watch.rs` timing flake in the parallel run), hle `183/0`; W32, W64, W32+DXR and W32+`VICTORY_PORT_CBV=1` translate with zero counter regression; `translate --linked` **71/71**; release build with `diagnostics` off and `victory_rtx.exe` SHA-256 `FD5AFB8BDB75EEFD49A5F16D3DE8D27C5108E7D7CC377831C9056BBA1C5155B5`; `cargo xtask policy` **308 files ok, 0 violations**.
+
+Live A/B used the same `VICTORY_KEYS`, scene window and final binary, about 187 s (127-137 s gameplay), with HWND-only `PrintWindow(PW_RENDERFULLCONTENT)` captures at 120 s and 150 s. Error counters were zero in every run.
+
+| Run | Switches | Median FPS | 1% low | Median ms | p99 ms | CBV in-place tables | Visual |
+|---|---|---:|---:|---:|---:|---:|---|
+| A baseline | shields active, Port RT off | `15.2` | `1.0` | `71.8` | `1020.2` | - | clean face / cabin |
+| B `VICTORY_PORT_RT=1` | Port RT only | `17.1` | `3.4` | `58.6` | `291.3` | - | clean face / plane / trees |
+| C `VICTORY_PORT_CONSTANTS=1` + `VICTORY_PORT_CBV=1` | port 1 in place, port 5 on | `16.7` | `5.7` | `61.0` | `176.6` | `0` | clean face / plane / cabin, no surface drop |
+| D stacked | Port RT + 13B-2 set + smart ReBAR | `19.7` | `5.9` | `50.7` | `169.8` | - | clean face / plane / trees |
+
+Activation evidence: `renderer port RT (VICTORY_PORT_RT=1) per frame: ... 0.00 let through by the order, 0.00 cut behind the copy, 0.00 left to wait ... 0.0 fills ...` in both B and D, so the `BEHIND_PLACED` path never triggered in this scene. Run C logged `renderer port 1 (VICTORY_PORT_CONSTANTS=1): 1 regions ... 185 MB ... 1 title buffers and windows placed in them` and `renderer port 5 (VICTORY_PORT_CBV=1) per frame: 0 tables' constant buffers read by the card in place ... 1-2 not on 16 bytes`, so the in-place CBV counter stayed at zero even with port 1 active. The median difference between A and B is therefore not evidence for the switch. Port RT stays **opt-in and off by default** (NO-GO for a default); the shields are **GO as default safety guards** with no crash, surface drop or visual artifact. Default DXR remains NO-GO and the DXR code was not touched.
 
 ## 4. Measurements not performed
 

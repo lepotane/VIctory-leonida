@@ -145,8 +145,9 @@ cargo xtask policy
 | `translate --linked` | 超大的 **71/71** 个 mesh 程序与像素着色器链接后，均在 32768 字节内有效 |
 | DXR 状态 | `DXR-STATE 86 trace / 52 lifted / 8 pre-shrink / 34 software`；默认未开启 |
 | `translate --validate`（开启 `VICTORY_PORT_CBV=1`） | 与 W32 相同的计数（`26177/26177`、CS `2763/2763`）；无着色器回归 |
-| 单元测试（最近一轮） | shader `354/0`、gpu `505/0`（7 个新测试）、hle `183/0` |
-| 资产策略 | `305 files ok`、`policy=0` |
+| `translate --validate`（开启 `VICTORY_PORT_RT=1`） | 关闭时旧路径不变；可选提交路径不改变着色器表 |
+| 单元测试（最近一轮） | shader `356/0`、gpu `511/0`、hle `183/0` |
+| 资产策略 | `308 files ok`、`policy=0` |
 | 实机关卡 | 10/10，均为 `EXITCODE=0` |
 
 > 📐 **测量定义：** 独立的 `translate --validate` 计数按设计保持 `8694/8765`；这 71 个程序只有与像素着色器链接后才有效。臆造配对属于推测行为，故未进行。见 [VALIDATION.md](VALIDATION.md)。
@@ -188,6 +189,7 @@ cargo xtask policy
 | **第 13B-2 轮**（`ALIAS_RT` / `READBACK_POOL`，opt-in） | `~187 s` / `135-141 s` | `19.4 → 19.6 / 19.4` | `51.5 → 51.0 / 51.6` | `1318.6 → 279.0 / 381.2` | A → B（alias）/ C（alias+池+aside）；300 个 aliased RT / 节省 388 MB、5707 次 readback 复用；0 错误 |
 | **第 13B-3 轮**（`BAR_SMART_MB` / `PORT_CBV`，opt-in） | `~187 s` / `135-141 s` | `20.1 → 20.0 / 19.3 / 20.1` | `49.7 → 50.0 / 51.7 / 50.2` | `1523.6 → 318.0 / 338.3 / 477.9` | A → B（ReBAR）/ C（port 5）/ D（stacked）；该场景未触发热度迁移与就地 CBV，无可证实收益；0 错误 |
 | 第 13B-3 轮重复基线（A2） | `186.4 s` / `138 s` | `18.5` | `55.7` | `931.0` | 同一二进制、开关关闭；`18.5-20.1 FPS` 的基线波动使 B/C 差异处于噪声范围内 |
+| **第 13B-4 轮**（`PORT_RT` 可选、通用防护默认开启） | `~187 s` / `127-137 s` | `15.2 → 17.1 / 16.7 / 19.7` | `71.8 → 58.6 / 61.0 / 50.7` | `1020.2 → 291.3 / 176.6 / 169.8` | A → B（Port RT）/ C（`PORT_CONSTANTS`+`PORT_CBV`）/ D（叠加）；Port RT 计数 `0.00`、CBV 就地表 `0`，无可证实收益；防护正常，0 错误 |
 
 > 💾 **VRAM 说明：** 日志中的 `78,786 MB`、`107,776 MB` 是累计上传计数器，非瞬时 VRAM 占用。预算 `15339 MB`，16 GB 卡瞬时峰值 `15280 MB`。注意事项见 [VALIDATION.md](VALIDATION.md)。
 
@@ -201,6 +203,7 @@ cargo xtask policy
 - 🟠 加载期间 p99 可能很高（soak 为 `745.8 ms`，13B 基线为 `1316 ms`）。
 - 🟡 8 GB VRAM 与 AMD 路径未验证；相关开关保持关闭。
 - 🟡 13B-3 的 opt-in 未设为默认：`VICTORY_BAR_SMART_MB=512` 在测量窗口内为中性，`VICTORY_PORT_CBV=1` 有轻微中位数代价；该场景未触发热度驱动迁移和就地 CBV 路径。
+- 🟡 13B-4 的 `VICTORY_PORT_RT=1` 有激活日志但计数全为 `0.00`；保持可选且关闭。`PORT_CONSTANTS=1` 下 port 1 就地工作（185 MB），`PORT_CBV` 仍报告 `0` 个就地表。防护是默认安全保护，不是性能承诺。
 - 🟡 静态关卡干净，但 `clippy` 基线为 `63` 条源码警告（无新增）。
 
 📄 详情：[KNOWN-LIMITS.md](KNOWN-LIMITS.md)。

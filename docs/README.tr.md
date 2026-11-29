@@ -145,8 +145,9 @@ cargo xtask policy
 | `translate --linked` | aşırı boyutlu **71/71** mesh programı, pixel shader ile 32768 bayt içinde geçerli |
 | DXR durumu | `DXR-STATE 86 trace / 52 lifted / 8 pre-shrink / 34 software`; varsayılan açık değil |
 | `translate --validate` (`VICTORY_PORT_CBV=1` açık) | W32 ile aynı sayaçlar (`26177/26177`, CS `2763/2763`); shader regresyonu yok |
-| Birim testleri (son tur) | shader `354/0`, gpu `505/0` (7 yeni test), hle `183/0` |
-| Asset policy | `305 files ok`, `policy=0` |
+| `translate --validate` (`VICTORY_PORT_RT=1` açık) | kapalıyken eski yol değişmedi; opt-in submit yolu shader tablolarını değiştirmiyor |
+| Birim testleri (son tur) | shader `356/0`, gpu `511/0`, hle `183/0` |
+| Asset policy | `308 files ok`, `policy=0` |
 | Canlı kapılar | 10/10 kapı `EXITCODE=0` |
 
 > 📐 **Ölçüm tanımı:** bağımsız `translate --validate` sayacı tasarım gereği `8694/8765` kalır; 71 program yalnızca pixel shader ile bağlandığında doğrulanır. Keyfi eşleştirme spekülatif olacağından yapılmamıştır. Bkz. [VALIDATION.md](VALIDATION.md).
@@ -188,6 +189,7 @@ Yeni bir optimizasyon, aynı donanım ve aynı sahne penceresinde alternatif A/B
 | **Dalga 13B-2** (`ALIAS_RT` / `READBACK_POOL`, opt-in) | `~187 sn` / `135-141 sn` | `19.4 → 19.6 / 19.4` | `51.5 → 51.0 / 51.6` | `1318.6 → 279.0 / 381.2` | A → B (alias) / C (alias+havuz+aside); 300 aliased RT / 388 MB kazanç, 5707 readback reuse; 0 hata |
 | **Dalga 13B-3** (`BAR_SMART_MB` / `PORT_CBV`, opt-in) | `~187 sn` / `135-141 sn` | `20.1 → 20.0 / 19.3 / 20.1` | `49.7 → 50.0 / 51.7 / 50.2` | `1523.6 → 318.0 / 338.3 / 477.9` | A → B (ReBAR) / C (port 5) / D (stacked); ısı kaynaklı taşıma ve yerinde CBV bu sahnede tetiklenmedi, kanıtlı kazanç yok; 0 hata |
 | Dalga 13B-3 tekrar temel (A2) | `186.4 sn` / `138 sn` | `18.5` | `55.7` | `931.0` | Aynı ikili, anahtarlar kapalı; `18.5-20.1 FPS` temel dağılımı B/C farklarını gürültü seviyesinde bırakıyor |
+| **Dalga 13B-4** (`PORT_RT` opt-in, evrensel kalkanlar varsayılan) | `~187 sn` / `127-137 sn` | `15.2 → 17.1 / 16.7 / 19.7` | `71.8 → 58.6 / 61.0 / 50.7` | `1020.2 → 291.3 / 176.6 / 169.8` | A → B (Port RT) / C (`PORT_CONSTANTS`+`PORT_CBV`) / D (stacked); Port RT sayaçları `0.00`, CBV yerinde tablo `0`; kanıtlı switch kazancı yok; kalkanlar temiz, 0 hata |
 
 > 💾 **VRAM notu:** loglardaki `78,786 MB` ve `107,776 MB` kümülatif yükleme sayaçlarıdır, anlık VRAM kullanımı değildir. Bütçe `15339 MB`, 16 GB kartta anlık tepe `15280 MB`. Uyarılar: [VALIDATION.md](VALIDATION.md).
 
@@ -201,6 +203,7 @@ Yeni bir optimizasyon, aynı donanım ve aynı sahne penceresinde alternatif A/B
 - 🟠 Yükleme anlarında p99 yüksek kalabilir (`745.8 ms` soak, `1316 ms` 13B temeli).
 - 🟡 8 GB VRAM ve AMD yolları doğrulanmadı; ilgili anahtarlar kapalı.
 - 🟡 13B-3 opt-in'leri varsayılan değil: `VICTORY_BAR_SMART_MB=512` ölçülen pencerede nötr, `VICTORY_PORT_CBV=1` küçük medyan maliyetliydi; ısı kaynaklı pencere taşıması ve yerinde CBV yolu bu sahnede tetiklenmedi.
+- 🟡 13B-4 `VICTORY_PORT_RT=1` aktivasyonu loglandı fakat tüm sayaçlar `0.00` kaldı; opt-in ve kapalı. `PORT_CONSTANTS=1` ile port 1 yerinde çalıştı (185 MB), `PORT_CBV` ise yine `0` yerinde tablo bildirdi. Kalkanlar varsayılan güvenlik korumasıdır, performans iddiası değildir.
 - 🟡 Statik kapılar temiz, ancak `clippy` tabanı `63` kaynak uyarıdır (yeni uyarı yok).
 
 📄 Ayrıntı: [KNOWN-LIMITS.md](KNOWN-LIMITS.md).
