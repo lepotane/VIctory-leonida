@@ -1610,6 +1610,13 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+/// The dynamic slots of a capped host heap without `VICTORY_DYNAMIC_SLOTS`:
+/// 393,216, leaving the title 606,783. `DYNAMIC` ran out as a new area
+/// streamed in (up to 1,900 draws dropped in five seconds: see-through
+/// patches on the character and a ghosted picture); with these no draw was
+/// dropped on the same walk.
+const PORTABLE_DYNAMIC_DEFAULT: u32 = DYNAMIC + (DYNAMIC >> 1);
+
 /// For the line of `crate::host::wait_for_slots`: the fewest dynamic slots a
 /// view heap had free since the last line (`u32::MAX`: none was asked for),
 /// and how many that heap has in all.
@@ -1627,7 +1634,9 @@ fn dynamic_slots_capped(null: u32, asked: Option<u32>) -> u32 {
         return DYNAMIC;
     }
     let max_half = (null / 2).max(DYNAMIC);
-    asked.unwrap_or(DYNAMIC).clamp(DYNAMIC, max_half)
+    asked
+        .unwrap_or(PORTABLE_DYNAMIC_DEFAULT)
+        .clamp(DYNAMIC, max_half)
 }
 
 fn dynamic_slots(count: u32, null: u32) -> u32 {
@@ -6802,7 +6811,8 @@ mod bake_flip_tests {
     #[test]
     fn dynamic_slots_capped_honors_env_within_half_heap() {
         assert_eq!(dynamic_slots_capped(0, Some(524_288)), DYNAMIC);
-        assert_eq!(dynamic_slots_capped(999_999, None), DYNAMIC);
+        assert_eq!(dynamic_slots_capped(999_999, None), 393_216);
+        assert_eq!(dynamic_slots_capped(999_999, Some(393_216)), 393_216);
         assert_eq!(dynamic_slots_capped(999_999, Some(524_288)), 499_999);
         assert_eq!(dynamic_slots_capped(999_999, Some(1)), DYNAMIC);
         assert_eq!(dynamic_slots_capped(999_999, Some(384_000)), 384_000);
