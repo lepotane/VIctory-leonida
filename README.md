@@ -2,7 +2,7 @@
 
 # 🟦 VIctory-leonida 🟦
 
-### 🧩 Windows için açık kaynaklı konsol uyumluluk katmanı · kaynak kod + dokümantasyon
+### 🧩 Open-source console compatibility layer for Windows · source code + documentation
 
 🟢 `GPL-3.0-or-later` &nbsp; 🟦 `Rust 2024` &nbsp; 🟪 `Windows 11 x64` &nbsp; 🟩 `D3D12 / DXIL` &nbsp; 🟧 `clean-room` &nbsp; ⬜ `no binaries`
 
