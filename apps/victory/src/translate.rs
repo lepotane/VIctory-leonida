@@ -1,7 +1,7 @@
 //! The offline batch: every shader found goes through the translator, and
 //! what it cannot handle yet is tallied (decision 0003).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -951,6 +951,143 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `translate --linked`: report each pair of shaders in `file` translated
+/// alone and for each other. The file holds one mesh and one pixel hash per
+/// line (16 hex digits, as `--list` and a run's log name them). With
+/// `--validate` the emitted DXIL is checked; with `--pipelines` the linked
+/// pair is also made into a host pipeline.
+/// Based-on: ZigZagBoi1-ScarlettPort@968e169bea091a9cbab3ceec0d65ed3419fdb358
+pub fn linked(paths: Vec<PathBuf>, file: &Path, validate: bool, pipelines: bool) -> Result<()> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for line in std::fs::read_to_string(file)?.lines() {
+        let words: Vec<String> = line
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .filter(|w| w.len() >= 16)
+            .map(|w| w[..16].to_ascii_lowercase())
+            .collect();
+        if let [ms, ps, ..] = words.as_slice() {
+            pairs.push((ms.clone(), ps.clone()));
+        }
+    }
+    let wanted: HashSet<&str> = pairs.iter().flat_map(|(m, p)| [m.as_str(), p.as_str()]).collect();
+    let paths = crate::default_paths(paths)?;
+    let mut found: HashMap<String, Vec<u8>> = HashMap::new();
+    for root in &paths {
+        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
+            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+                continue;
+            }
+            let Ok(data) = std::fs::read(entry.path()) else { continue };
+            for job in sources(&data) {
+                let Some(bytes) = job.bytes() else { continue };
+                let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+                if wanted.contains(hash.as_str()) {
+                    found.entry(hash).or_insert_with(|| bytes.to_vec());
+                }
+            }
+        }
+    }
+    let mut validator = if validate {
+        let dll = Validator::default_path();
+        Some(Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?)
+    } else {
+        None
+    };
+    let host = if pipelines { Some(Host::new(false).map_err(anyhow::Error::msg)?) } else { None };
+    let mut signer = if pipelines {
+        let dll = Validator::default_path();
+        Some(Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?)
+    } else {
+        None
+    };
+    let mut check = |dxil: &[u8]| -> String {
+        let size = emit::mesh_output_size(dxil).map_or("-".to_owned(), |n| n.to_string());
+        let verdict = match validator.as_mut() {
+            Some(v) => {
+                let mut d = dxil.to_vec();
+                match v.validate(&mut d) {
+                    Ok(()) => "validated".to_owned(),
+                    Err(e) => format!("refused: {}", e.lines().next().unwrap_or("").trim()),
+                }
+            }
+            None => "not validated".to_owned(),
+        };
+        format!("{size} bytes, {verdict}")
+    };
+    let outputs = |dxil: &[u8]| {
+        Container::parse(dxil)
+            .ok()
+            .and_then(|c| c.part(FourCC::OSG1).map(|p| p.data.first().copied().unwrap_or(0)))
+            .unwrap_or(0)
+    };
+    let (mut fit, mut total, mut same) = (0, 0, 0);
+    for (ms, ps) in &pairs {
+        let (Some(m), Some(p)) = (found.get(ms), found.get(ps)) else {
+            println!("pair {ms} + {ps}: not found");
+            continue;
+        };
+        total += 1;
+        // A pixel input that no mesh output names is one the host would not link.
+        let unmatched = match (emit::pixel_inputs(p), Container::parse(m)) {
+            (Ok(ins), Ok(c)) => {
+                let outs = c.part(FourCC::OSG1).map(|o| o.data).unwrap_or(&[]);
+                let named = |n: &str, i: u32| -> bool {
+                    let count = outs.get(..4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+                    let base = outs.get(4..8).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+                    (0..count).any(|k| {
+                        let at = base + 32 * k;
+                        let word = |o: usize| outs.get(at + o..at + o + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+                        let name: Vec<u8> = outs.get(word(4) as usize..).unwrap_or(&[]).iter().take_while(|&&b| b != 0).copied().collect();
+                        word(8) == i && String::from_utf8_lossy(&name).eq_ignore_ascii_case(n)
+                    })
+                };
+                ins.iter().filter(|i| !i.name.starts_with("SV_") && !named(&i.name, i.index)).count()
+            }
+            _ => 0,
+        };
+        let own = emit::translate(m).ok().map(|h| h.dxil);
+        let alone = emit::translate(m).map_or_else(|e| format!("does not translate: {e}"), |h| {
+            format!("{} outputs, {}", outputs(&h.dxil), check(&h.dxil))
+        });
+        let with = emit::translate_for_pixel(m, p).map_or_else(
+            |e| format!("does not translate: {e}"),
+            |h| {
+                if own.as_deref() == Some(&h.dxil[..]) {
+                    same += 1;
+                }
+                let ok = emit::mesh_output_size(&h.dxil).is_some_and(|n| n <= emit::MESH_OUTPUT_LIMIT);
+                let line = format!("{} outputs, {}", outputs(&h.dxil), check(&h.dxil));
+                if ok && !line.contains("refused") {
+                    fit += 1;
+                }
+                line
+            },
+        );
+        let made = match (&host, signer.as_mut()) {
+            (Some(host), Some(v)) => {
+                match (emit::translate_for_pixel(m, p), emit::translate_for_pixel(p, p)) {
+                    (Ok(mut mh), Ok(mut ph)) => {
+                        let signed = v.validate(&mut mh.dxil).and_then(|()| v.validate(&mut ph.dxil));
+                        match signed {
+                            Ok(()) => match host.mesh_pipeline(&mh, &ph) {
+                                Ok(_) => "; pipeline created".to_owned(),
+                                Err(e) => format!("; pipeline refused: {e}"),
+                            },
+                            Err(e) => format!("; not signed: {}", e.lines().next().unwrap_or("")),
+                        }
+                    }
+                    _ => "; no pipeline (a stage does not translate)".to_owned(),
+                }
+            }
+            _ => String::new(),
+        };
+        println!("pair {ms} + {ps}: {unmatched} unmatched inputs; alone {alone}; linked {with}{made}");
+    }
+    println!("linked       {fit} of {total} pairs within {} bytes and valid", emit::MESH_OUTPUT_LIMIT);
+    println!("             {same} of {total} linked translations the same code as the mesh program's own");
+    Ok(())
 }
 
 #[cfg(test)]

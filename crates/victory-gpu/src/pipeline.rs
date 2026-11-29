@@ -71,6 +71,11 @@ pub(crate) struct Shader {
     pub(crate) bvh_input: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// Translations of this mesh program for the pixel shaders it is paired
+    /// with (keyed by their hash), when its own outputs pass the host's
+    /// 32 KiB. Based-on: ZigZagBoi1-ScarlettPort@968e169bea091a9cbab3ceec0d65ed3419fdb358
+    #[cfg(windows)]
+    linked: Mutex<HashMap<String, Option<Arc<Linked>>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -126,6 +131,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                linked: Mutex::new(HashMap::new()),
             })
         })
         .clone()
@@ -190,6 +197,71 @@ impl Shader {
                 done.ok()
             })
             .as_ref()
+    }
+}
+
+/// A mesh program and the pixel shader paired with it, translated for each
+/// other. Based-on: ZigZagBoi1-ScarlettPort@968e169bea091a9cbab3ceec0d65ed3419fdb358
+#[cfg(windows)]
+pub(crate) struct Linked {
+    pub(crate) mesh: Vec<u8>,
+    pub(crate) pixel: Vec<u8>,
+}
+
+#[cfg(windows)]
+impl Shader {
+    /// The host code to use for this mesh program when it is paired with
+    /// `pixel`. `None` when its own translation fits the host's output limit,
+    /// or when the pair cannot be translated for each other. The pair is
+    /// cached by the pixel shader's hash: the mesh program writes only the
+    /// components the pixel shader reads, and the pixel shader keeps only
+    /// the inputs it links with (the host links masks exactly).
+    pub(crate) fn linked_dxil(&self, pixel: &Shader) -> Option<Arc<Linked>> {
+        let own = &self.translated()?.host.dxil;
+        if victory_shader::emit::mesh_output_size(own)?
+            <= victory_shader::emit::MESH_OUTPUT_LIMIT
+        {
+            return None;
+        }
+        let mut linked = self.linked.lock().unwrap_or_else(|e| e.into_inner());
+        linked
+            .entry(pixel.hash.clone())
+            .or_insert_with(|| {
+                let pair = crate::shader_cache::host_shader_for_pixel(&self.container, &pixel.container)
+                    .and_then(|m| {
+                        crate::shader_cache::host_shader_for_pixel(&pixel.container, &pixel.container)
+                            .map(|p| (m, p))
+                    });
+                match pair {
+                    Ok((h, p))
+                        if victory_shader::emit::mesh_output_size(&h.dxil)
+                            .is_some_and(|n| n <= victory_shader::emit::MESH_OUTPUT_LIMIT) =>
+                    {
+                        tracing::info!(
+                            hash = %self.hash,
+                            pixel = %pixel.hash,
+                            "mesh shader translated for its pixel shader (outputs past 32 KiB)"
+                        );
+                        Some(Arc::new(Linked {
+                            mesh: h.dxil,
+                            pixel: p.dxil,
+                        }))
+                    }
+                    Ok(_) => {
+                        tracing::warn!(
+                            hash = %self.hash,
+                            pixel = %pixel.hash,
+                            "mesh shader outputs pass 32 KiB even with its pixel shader's reads only"
+                        );
+                        None
+                    }
+                    Err(e) => {
+                        tracing::warn!(hash = %self.hash, pixel = %pixel.hash, error = %e, "mesh shader does not translate for its pixel shader");
+                        None
+                    }
+                }
+            })
+            .clone()
     }
 }
 

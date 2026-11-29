@@ -517,7 +517,8 @@ impl Host {
         };
         let device: ID3D12Device2 = self.device.cast().map_err(err)?;
         // SAFETY: the stream points at live data and outlives the call.
-        unsafe { device.CreatePipelineState(&desc) }.map_err(err)
+        // Based-on: ZigZagBoi1-ScarlettPort@968e169bea091a9cbab3ceec0d65ed3419fdb358
+        unsafe { device.CreatePipelineState(&desc) }.map_err(|e| self.explained(e))
     }
 }
 

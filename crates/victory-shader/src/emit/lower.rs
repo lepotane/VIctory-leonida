@@ -409,6 +409,15 @@ struct Lower<'a> {
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
+    /// For a mesh program paired with a pixel shader, the output elements it
+    /// keeps (vertex, primitive) as emitted: each one's new id and columns,
+    /// `None` for one left out. Lowering still numbers elements as the
+    /// console signature does; the stores and the final signature renumber.
+    linked: Option<(Vec<Option<Linked>>, Vec<Option<Linked>>)>,
+    /// The same for the inputs of a pixel shader translated for its mesh
+    /// program: only the components its signature marks read are kept. Any
+    /// input lowering adds comes after them and is unchanged.
+    linked_inputs: Option<Vec<Option<Linked>>>,
     /// How lane masks become data.
     mask_data: MaskData,
     /// The instruction being lowered may read lane masks as data.
@@ -1441,6 +1450,72 @@ fn input_packs(io: &StageIo, inputs: &[SigElement]) -> Vec<(u8, Option<u8>)> {
         .collect()
 }
 
+// Based-on: ZigZagBoi1-ScarlettPort@968e169bea091a9cbab3ceec0d65ed3419fdb358
+
+/// Why a pixel program translated with its inputs cut down to what its
+/// signature marks read cannot be lowered: its code uses another channel.
+const UNMARKED_INPUT: Why = "a pixel input channel its signature does not mark read";
+
+/// An output element as emitted for the pixel shader it links with: its new
+/// id and the columns it keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Linked {
+    pub id: u32,
+    pub col: u8,
+    pub cols: u8,
+}
+
+/// Cut mesh outputs to the components the linked pixel shader reads.
+/// System values stay whole. An arbitrary element keeps the run of columns
+/// between the first and last its input reads (the columns are contiguous);
+/// one with no matching input, or none read, is dropped. Kept elements get
+/// consecutive ids and keep their rows so linkage still matches.
+pub(crate) fn linked_outputs(outputs: &[SigElement], reads: &[super::PixelInput]) -> Vec<Option<Linked>> {
+    let mut next = 0;
+    outputs
+        .iter()
+        .map(|e| {
+            let own = ((1u8 << e.cols) - 1) << e.col;
+            let read = if e.kind != 0 {
+                own
+            } else {
+                reads
+                    .iter()
+                    .filter(|r| r.index == e.index && r.name.eq_ignore_ascii_case(&e.name))
+                    .fold(0, |m, r| m | r.read)
+                    & own
+            };
+            (read != 0).then(|| {
+                let col = read.trailing_zeros() as u8;
+                let last = 7 - read.leading_zeros() as u8;
+                next += 1;
+                Linked {
+                    id: next - 1,
+                    col,
+                    cols: last - col + 1,
+                }
+            })
+        })
+        .collect()
+}
+
+/// The elements that [`linked_outputs`] keeps, with just those columns and
+/// the written components among them.
+pub(crate) fn link_elements(all: &[SigElement], linked: &[Option<Linked>]) -> Vec<SigElement> {
+    all.iter()
+        .zip(linked)
+        .filter_map(|(e, l)| {
+            let l = l.as_ref()?;
+            let mut e = e.clone();
+            let usage = (u16::from(e.usage) << e.col >> l.col) as u8;
+            e.usage = usage & ((1u8 << l.cols) - 1);
+            e.col = l.col;
+            e.cols = l.cols;
+            Some(e)
+        })
+        .collect()
+}
+
 /// Vertex or mesh outputs of 16-bit values (see [`Lower::half_outputs`]):
 /// a packed row's partner is the next 16-bit row of the signature that no
 /// output entry names, taken in row order.
@@ -1894,6 +1969,11 @@ impl<'a> Lower<'a> {
             no_barrier,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
+            linked: None,
+            linked_inputs: (x.native.stage == HwStage::Ps)
+                .then(super::pixel_reads)
+                .flatten()
+                .map(|reads| linked_outputs(&x.inputs, &reads)),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
                 HwStage::Ps | HwStage::Vs => MaskData::Host,
@@ -2950,6 +3030,15 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        if let Some((v, p)) = self.linked.take() {
+            self.s.outputs = link_elements(&self.s.outputs, &v);
+            self.s.prims = link_elements(&self.s.prims, &p);
+        }
+        if let Some(linked) = self.linked_inputs.take() {
+            let added = self.s.inputs.split_off(linked.len());
+            self.s.inputs = link_elements(&self.s.inputs, &linked);
+            self.s.inputs.extend(added);
+        }
         Ok(Lowered {
             wave_size,
             ray_lifted: ray_loops.len() as u32,
@@ -3200,6 +3289,26 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// The id and channel an input has as emitted. Without a linked pixel
+    /// shader those are the declaration's; with one, a channel it does not
+    /// mark read is absent, and a kept one is renumbered with its element.
+    fn input_slot(&self, id: usize, col: u8) -> Option<(u32, u8)> {
+        let Some(linked) = &self.linked_inputs else {
+            return Some((id as u32, col));
+        };
+        match linked.get(id) {
+            Some(l) => {
+                let l = (*l)?;
+                let at = self.s.inputs[id].col + col;
+                (l.col..l.col + l.cols).contains(&at).then(|| (l.id, at - l.col))
+            }
+            None => {
+                let kept = linked.iter().flatten().count();
+                Some(((kept + id - linked.len()) as u32, col))
+            }
+        }
+    }
+
     fn load_input(&mut self, id: usize, col: u8) -> Val {
         if self.s.inputs[id].half {
             // shortcut: 16-bit vertex inputs (the fetch routine's) are not
@@ -3211,6 +3320,9 @@ impl<'a> Lower<'a> {
 
     /// An input element's channel as declared (16-bit ones as 32-bit floats).
     fn load_any_input(&mut self, id: usize, col: u8) -> Val {
+        let Some((slot, channel)) = self.input_slot(id, col) else {
+            return Val::Missing(UNMARKED_INPUT);
+        };
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let (int, bit) = (e.comp != 9, e.comp == 1);
@@ -3230,9 +3342,9 @@ impl<'a> Lower<'a> {
         };
         let entry = self.s.entry;
         let args = [
-            self.s.m.i32(id as u32),
+            self.s.m.i32(slot),
             self.s.m.i32(0),
-            self.s.m.i8(col),
+            self.s.m.i8(channel),
             self.s.m.undef(self.s.t.i32),
         ];
         let v = self.s.op(
@@ -5294,11 +5406,31 @@ impl<'a> Lower<'a> {
             }
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);
+            // Still too big: when this program is paired with a known pixel
+            // shader, declare and write only the components that shader
+            // reads, and link the two with the same masks.
+            if !fits(mesh)
+                && let Some(reads) = super::pixel_reads()
+            {
+                let (v, p) = (
+                    linked_outputs(&self.s.outputs, &reads),
+                    linked_outputs(&self.s.prims, &reads),
+                );
+                let (kv, kp) = (link_elements(&self.s.outputs, &v), link_elements(&self.s.prims, &p));
+                if mesh_output_bytes(&kv, &kp, mesh.max_vertices, mesh.max_primitives)
+                    <= MESH_OUTPUT_LIMIT
+                {
+                    self.linked = Some((v, p));
+                }
+            }
             // shortcut: outputs past the cap even at the lane count are
             // still emitted with the lower maxima (drivers take them);
             // refuse them here if one hangs.
             // Experiment (`VICTORY_MESH_OUTPUT_STRICT=1`): they are refused.
-            if !fits(mesh) && std::env::var_os("VICTORY_MESH_OUTPUT_STRICT").is_some() {
+            if !fits(mesh)
+                && self.linked.is_none()
+                && std::env::var_os("VICTORY_MESH_OUTPUT_STRICT").is_some()
+            {
                 return Err("a mesh shader whose outputs pass the host's 32 KiB");
             }
             self.s.mesh = Some(mesh);
@@ -11600,12 +11732,12 @@ impl<'a> Lower<'a> {
                 _ => Err("an input"),
             };
         };
-        let v0 = self.vertex_input(id, col, 0);
+        let v0 = self.vertex_input(id, col, 0)?;
         let c = self.cur;
         let mut acc = p0.then_some(v0);
         for (k, w) in [(1, i), (2, j)] {
             let Some(w) = w else { continue };
-            let vk = self.vertex_input(id, col, k);
+            let vk = self.vertex_input(id, col, k)?;
             let d = self.s.m.bin(c, Bin::Sub, vk, v0);
             acc = Some(match acc {
                 Some(a) => self.fmad(w, d, a),
@@ -11618,7 +11750,8 @@ impl<'a> Lower<'a> {
 
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
-    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> Result<V, Why> {
+        let (slot, channel) = self.input_slot(id, col).ok_or(UNMARKED_INPUT)?;
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;
@@ -11630,9 +11763,9 @@ impl<'a> Lower<'a> {
         self.s.flags |= flags::BARYCENTRICS;
         let entry = self.s.entry;
         let args = [
-            self.s.m.i32(id as u32),
+            self.s.m.i32(slot),
             self.s.m.i32(0),
-            self.s.m.i8(col),
+            self.s.m.i8(channel),
             self.s.m.i8(k),
         ];
         let v = self.s.op(
@@ -11643,11 +11776,11 @@ impl<'a> Lower<'a> {
             137,
             &args,
         );
-        if int {
+        Ok(if int {
             self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
         } else {
             v
-        }
+        })
     }
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit
@@ -13274,6 +13407,17 @@ impl<'a> Lower<'a> {
         };
         let colour = self.s.pixel && matches!(e.target, Target::Color(_));
         for (id, col, value, half) in stores {
+            let written = col;
+            // With a linked pixel shader, use the element's id and the
+            // channel as emitted; skip components that shader does not read.
+            let at = elements(self, primitive)[id].col + col;
+            let (emitted, col) = match &self.linked {
+                Some((v, p)) if mesh => match (if primitive { p } else { v })[id] {
+                    Some(l) if (l.col..l.col + l.cols).contains(&at) => (l.id, at - l.col),
+                    _ => continue,
+                },
+                _ => (id as u32, col),
+            };
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
                 // An f16 half, declared a 32-bit float on the host.
@@ -13289,7 +13433,7 @@ impl<'a> Lower<'a> {
                 x = self.as_int(f);
             }
             let el = &mut elements(self, primitive)[id];
-            el.usage |= 1 << col;
+            el.usage |= 1 << written;
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => {
                     let f = self.as_float(x);
@@ -13306,7 +13450,7 @@ impl<'a> Lower<'a> {
                 _ => (".i32", x),
             };
             let mut args = vec![
-                self.s.m.i32(id as u32),
+                self.s.m.i32(emitted),
                 self.s.m.i32(0),
                 self.s.m.i8(col),
                 x,
@@ -13752,6 +13896,114 @@ mod tests {
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// A mesh output element for the linking tests.
+    fn mesh_element(
+        name: &str,
+        index: u32,
+        kind: u8,
+        row: u32,
+        col: u8,
+        cols: u8,
+    ) -> super::super::container::SigElement {
+        super::super::container::SigElement {
+            name: name.into(),
+            index,
+            kind,
+            comp: 9,
+            interp: if kind == 3 { 4 } else { 2 },
+            row: Some(row),
+            col,
+            cols,
+            usage: (1u8 << cols) - 1,
+            half: false,
+        }
+    }
+
+    fn read(name: &str, index: u32, read: u8) -> super::super::PixelInput {
+        super::super::PixelInput {
+            name: name.into(),
+            index,
+            read,
+        }
+    }
+
+    #[test]
+    fn linked_outputs_keep_what_the_pixel_shader_reads() {
+        use super::{Linked, link_elements, linked_outputs};
+        let outputs = vec![
+            mesh_element("SV_Position", 0, 3, 0, 0, 4),
+            // only w is read
+            mesh_element("TEXCOORD", 0, 0, 1, 0, 4),
+            // declared by the pixel shader but read nowhere
+            mesh_element("TEXCOORD", 1, 0, 2, 0, 3),
+            // no pixel input at all
+            mesh_element("TEXCOORD", 2, 0, 3, 0, 2),
+            // x and z are read; the column between stays
+            mesh_element("COLOR", 0, 0, 4, 0, 4),
+            // shares row 3 at column 2; names are case insensitive
+            mesh_element("TEXCOORD", 16, 0, 3, 2, 1),
+        ];
+        let reads = [
+            read("SV_Position", 0, 0b0011),
+            read("TEXCOORD", 0, 0b1000),
+            read("TEXCOORD", 1, 0),
+            read("COLOR", 0, 0b0101),
+            read("texcoord", 16, 0b0100),
+        ];
+        let linked = linked_outputs(&outputs, &reads);
+        assert_eq!(
+            linked,
+            [
+                Some(Linked { id: 0, col: 0, cols: 4 }),
+                Some(Linked { id: 1, col: 3, cols: 1 }),
+                None,
+                None,
+                Some(Linked { id: 2, col: 0, cols: 3 }),
+                Some(Linked { id: 3, col: 2, cols: 1 }),
+            ]
+        );
+        let kept = link_elements(&outputs, &linked);
+        let shape: Vec<_> = kept
+            .iter()
+            .map(|e| (e.name.as_str(), e.index, e.row, e.col, e.cols, e.usage))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("SV_Position", 0, Some(0), 0, 4, 0b1111),
+                // the written w becomes the element's only column
+                ("TEXCOORD", 0, Some(1), 3, 1, 0b1),
+                ("COLOR", 0, Some(4), 0, 3, 0b111),
+                ("TEXCOORD", 16, Some(3), 2, 1, 0b1),
+            ]
+        );
+    }
+
+    #[test]
+    fn linked_outputs_bring_a_mesh_program_under_the_host_limit() {
+        use super::super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
+        use super::{link_elements, linked_outputs};
+        // 4 + 15 * 4 = 64 scalars fit 128 vertices exactly; one more
+        // 3-column element passes the limit.
+        let mut outputs = vec![mesh_element("SV_Position", 0, 3, 0, 0, 4)];
+        for n in 0..15 {
+            outputs.push(mesh_element("TEXCOORD", n, 0, n + 1, 0, 4));
+        }
+        assert_eq!(mesh_output_bytes(&outputs, &[], 128, 128), MESH_OUTPUT_LIMIT);
+        outputs.push(mesh_element("TEXCOORD", 15, 0, 16, 0, 3));
+        assert!(mesh_output_bytes(&outputs, &[], 128, 128) > MESH_OUTPUT_LIMIT);
+        // The pixel shader reads all of each but x alone of TEXCOORD3.
+        let mut reads: Vec<_> = (0..16).map(|n| read("TEXCOORD", n, 0xF)).collect();
+        reads[3].read = 0b0001;
+        let kept = link_elements(&outputs, &linked_outputs(&outputs, &reads));
+        assert_eq!(kept.len(), outputs.len());
+        assert!(mesh_output_bytes(&kept, &[], 128, 128) <= MESH_OUTPUT_LIMIT);
+        // Nothing to drop: the same elements come back.
+        let all: Vec<_> = (0..16).map(|n| read("TEXCOORD", n, 0xF)).collect();
+        let same = link_elements(&outputs, &linked_outputs(&outputs, &all));
+        assert_eq!(same, outputs);
+    }
 
     #[test]
     fn packed_pixel_inputs_find_their_second_row() {
