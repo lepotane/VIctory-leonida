@@ -1479,6 +1479,8 @@ fn apart_answer(first: usize, last: usize, guarded: bool) -> Option<Vec<(usize, 
 /// [`writes`] with only the pages in question held while the kernel and the
 /// guards answer ([`apart`]).
 fn writes_apart(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("VICTORY_WATCH_APART=1: askings about different pages go to the kernel side by side"));
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // A second time if a view block turned out to be private memory: the
     // guards have forgotten it, so it is asked about as other memory.

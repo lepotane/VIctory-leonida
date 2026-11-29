@@ -555,7 +555,12 @@ fn bury(finished: u64) {
 /// Based-on: ZigZagBoi1-ScarlettPort@5328982ae6264afe0e80c108102b53eddd696be0
 fn bury_aside() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_BURY_ASIDE").is_ok_and(|v| v.trim() == "1"))
+    let on = *ON.get_or_init(|| std::env::var("VICTORY_BURY_ASIDE").is_ok_and(|v| v.trim() == "1"));
+    if on {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("VICTORY_BURY_ASIDE=1: retired objects are released by the helper thread"));
+    }
+    on
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -3602,7 +3607,12 @@ fn dynamic_wait_line(frames: f64) {
 /// Based-on: ZigZagBoi1-ScarlettPort@7d912aa313e03dc898ebd38d9660d844061ccd04
 fn land_aside() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_LAND_ASIDE").is_ok_and(|v| v.trim() == "1"))
+    let on = *ON.get_or_init(|| std::env::var("VICTORY_LAND_ASIDE").is_ok_and(|v| v.trim() == "1"));
+    if on {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("VICTORY_LAND_ASIDE=1: landed lists are reset by the helper thread"));
+    }
+    on
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
