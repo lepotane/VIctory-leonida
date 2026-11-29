@@ -2416,3 +2416,4 @@ fn scalar_min_max_pass_the_comparison_to_conditional_select() {
         });
     }
 }
+mod cost_checks;
