@@ -3594,6 +3594,17 @@ fn dynamic_wait_line(frames: f64) {
     );
 }
 
+/// Whether a submission sent ahead leaves the reset of landed lists to the
+/// helper thread instead of doing it inline on the submitting thread
+/// (`VICTORY_LAND_ASIDE=1`, only with the relay). The relay already wakes the
+/// helper after each landing, and the submitting thread then did the same
+/// work first, inline, after every submission. Opt-in: default off.
+/// Based-on: ZigZagBoi1-ScarlettPort@7d912aa313e03dc898ebd38d9660d844061ccd04
+fn land_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LAND_ASIDE").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
@@ -5626,6 +5637,15 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
+        if relay() && land_aside() {
+            // The helper resets and keeps them ([`late_helper`]), off the
+            // submitting thread. No core affinity is set here, so the
+            // `victory-submit` pinning is untouched.
+            // Based-on: ZigZagBoi1-ScarlettPort@7d912aa313e03dc898ebd38d9660d844061ccd04
+            line().poke = true;
+            LINE_MOVED.notify_one();
+            return;
+        }
         let _landing = crate::timeline::span("landed lists reset and given back");
         land();
     }
