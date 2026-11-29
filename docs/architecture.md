@@ -1,99 +1,76 @@
-# Architecture
+# Mimari
 
+Bu belge, katmanların birbirini nasıl beslediğini ve kodun neden böyle bölündüğünü anlatır. Ölçüm sonuçları [VALIDATION.md](VALIDATION.md), anahtar kararları [SWITCHES.md](SWITCHES.md) içindedir.
+
+## Veri akışı
+
+```text
+kullanıcı dosyaları (her zaman depo dışı)
+   │
+   ├─ başlık dosyaları ─► victory-pipeline ─► victory-game
+   │                        victory-formats   victory-shader
+   │                              │
+   │                              ▼
+   │                       cache_dir (dönüştürülmüş veri)
+   │
+   └─ çalıştırılabilir ──► victory-loader ──► başlık kodu (x86-64)
+                            PE hazırlama, eşleme, TLS, bağlama
+                                   │ import'lar
+                                   ▼
+                            victory-hle ──► host Windows API'leri
+                                   │ D3D12.X
+                                   ▼
+                            victory-gpu ──► host D3D12
+                                   │ pipeline oluşturma
+                                   ▼
+                            victory-shader ◄─► cache_dir
 ```
- user's files (outside repo)             VIctory
- ───────────────────────────             ─────────────────────────────────────────
- game assets ──────────────────────────► victory-pipeline + victory-game
-                                         (victory-formats, victory-shader)
-                                                    │
-                                                    ▼
-                                         cache_dir: converted data
-                                                    │
- game executable ─► victory-loader ────► title code (native x86-64)
-                    prepare, map, bind      │ imports
-                                            ▼
-                                         victory-hle ── host Windows (shared APIs)
-                                            │ D3D12.X
-                                            ▼
-                                         victory-gpu ─► host D3D12
-                                            │ shaders at pipeline creation
-                                            ▼
-                                         victory-shader ◄─► cache_dir
-```
 
-Shaders are translated when the title creates a pipeline, from the bytes it
-passes, wherever it loaded them from (executable, archive, memory).
-Converting them ahead of time from files is only a warm-up.
+Shader'lar dosyalardan önceden dönüştürülmez: başlık bir pipeline oluşturduğunda, shader baytları nereden gelmiş olursa olsun (çalıştırılabilir, arşiv, bellek) o anda çevrilir. Ön ısınma yalnızca önbelleği doldurur; doğru davranışın garantisi değildir.
 
-## Crates
+## Crate'ler
 
-| Crate | Role |
-|-------|------|
-| `victory-core` | config, asset-policy guard, logging |
-| `victory-pe` | read-only PE32+ and import-library analysis |
-| `victory-loader` | prepare, map, bind and start the title image |
-| `victory-hle` | console API implementations, host pass-through policy |
-| `victory-gpu` | D3D12.X objects, command lists and GPU memory → host D3D12 |
-| `victory-shader` | Xbox shader containers → host shaders |
-| `victory-formats` | the GPU's texture layouts (sizes, tiling, detiling), BCPack, audio codecs |
-| `victory-pipeline` | converter trait, content-addressed cache |
-| `victory-game` | the title-specific formats, build identities, hooks |
-| `apps/victory` | command-line front end |
-| `xtask` | asset-policy check, git hooks |
-| `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |
+| Crate | Sorumluluk | Not |
+|---|---|---|
+| `victory-core` | yapılandırma, `ensure_outside_repo`, günlükleme | Tüm yazma yolları depo dışını zorunlu kılar |
+| `victory-pe` | PE32+ ve import kütüphanesi okuma | Salt okunur; eşleme mantığı burada değil |
+| `victory-loader` | eşleme, bağlama, TLS slotları, çökme raporu | `victory run --execute` modül+rva ve yığın adı verir |
+| `victory-hle` | konsol API'leri, host geçiş politikası, sanal sürücü | Çevrimdışı servisler konsol davranışını taklit eder |
+| `victory-gpu` | D3D12.X nesneleri, komut listeleri, bellek | Gözlem/kilit, gönderim ve kaynak yolları burada |
+| `victory-shader` | konsol shader → host shader | SSA kurulumu, yapılandırma, kaynak izleme, DXIL emits |
+| `victory-formats` | doku düzeni, detiling, BCPack, ses | BCPack sabit tabloları tek belgelenmiş istisnadır |
+| `victory-pipeline` | dönüştürücü trait, içerik adresli önbellek | Önbellek anahtarı translator ayarlarına bağlıdır |
+| `victory-game` | başlığa özel biçimler ve derleme kimlikleri | Platform kodu bundan bağımsız test edilir |
+| `apps/victory` | `run`, `census`, `translate`, `replay` komutları | `census` çalıştırmadan sınıflandırmayı gösterir |
+| `xtask` | asset policy ve git kancası | Allowlist denetimi pre-commit ile zorunlu |
 
-Everything except `victory-game` is platform-level and can be tested with
-any Xbox Series title.
+## Import çözümü
 
-## Import resolution
+Başlığın `dll!function` import'ları şu sırayla çözülür:
 
-For every `dll!function` the title imports, in order:
+1. `victory-hle::modules` içindeki kendi uygulamamız (her zaman kazanır);
+2. `HostPolicy` izin veriyorsa host'un kendi fonksiyonu;
+3. Başlığın yanında bulunan ve aynı şekilde eşlenen bir DLL'in export'u;
+4. Çağrıldığında adını söyleyen üretilmiş stub (`--unimplemented trap` hata ayıklayıcıya girer).
 
-1. our implementation in `victory-hle::modules` (always wins);
-2. the host's own function, if `HostPolicy` allows that DLL;
-3. an export of a DLL the title ships beside its executable, mapped like
-   the executable (only DLLs neither of the above serves);
-4. a generated stub that names the import when called (`--unimplemented
-   trap` breaks into the debugger and aborts; `zero` logs once and returns 0).
+Konsola özel bir DLL'in `LoadLibrary*` çağrısı, uyguladığımız bir modül için sanal tanıtıcı döndürür; `GetProcAddress` kendi fonksiyonlarımızı bulur. Başlığa ait bir DLL için eşlenmiş görüntü döner. `QueryApiImpl`, sağlayıcı ve arayüz kimliğine göre çalışma zamanı nesnelerini verir; çevrimiçi alanlar çevrimdışı konsol gibi yanıt verir. Kalıcı kayıtlar `VICTORY_DATA_DIR` altındaki dosyalardır.
 
-`LoadLibrary*` of a console-only DLL we implement (e.g. `xgameruntime.dll`)
-returns a pseudo handle; `GetProcAddress` on it finds our functions.
-`LoadLibrary*` of a title DLL returns its mapped image, mapping it first if
-nothing imports it. By name, as by import, a title gets only host DLLs
-`HostPolicy` passes through, and `GetProcAddress` on one returns our
-override where import binding would.
-`QueryApiImpl` hands out our runtime objects by provider and interface id
-(`victory-hle::modules::xgameruntime` lists the areas); online areas answer
-as an offline console. Game saves are files under `VICTORY_DATA_DIR`.
+Başlık depolaması konsolda bir sürücüdür ve başlık yollarını buna göre kurar. `victory-hle::modules::files`, yol alan her import'u bağlar ve sanal sürücü yollarını host klasörüne çevirir. Statik TLS erişimleri slot 0 üzerinden çalışır; DLL olarak eşlenen görüntüler için ek slot kullanılır ve `victory-loader::tls` bu erişimleri yönlendirir.
 
-Title storage is a drive on the console, and titles build paths on that.
-`victory-hle::modules::files` binds every path-taking title import
-(kernel32 and the C/C++ runtime) and rewrites paths on a virtual drive to
-the host folder behind it; persistent local storage is one such drive over
-a folder under `VICTORY_DATA_DIR`. Other paths reach the host unchanged.
+## Shader hattı
 
-An exe's code reaches its static TLS as slot 0; mapped as a DLL it gets
-another slot, so the loader redirects those loads (`victory-loader::tls`).
-`victory run --execute` installs a crash reporter that names faults as
-`module+rva` and unwinds the faulting thread's stack
-(`victory-loader::crash`).
+1. `victory_shader::ir::build` yerel programı SSA'ya indirger; her makine talimatı bir SSA talimatıdır.
+2. `victory_shader::structure` EXEC maskelerini kaldırır: wave maskesi testleri kare bazlı dallara, vektör talimatları yalnızca gereken yerlerde koruma alır.
+3. `victory_shader::resource`, her descriptor ve skaler bellek adresini kök parametreye (tablo, heap, root descriptor, sabit) izler.
+4. Waterfall döngülerinde ilk lane'den okunan descriptor'lar, maskeli seçim veya if/else yollarından her lane'in kendi yüküne izlenir ve tek geçişte non-uniform heap indeksiyle erişilir.
+5. Üretilen DXIL, `translate --validate` ve (eşleşen programlar için) `translate --linked --validate` kapılarında doğrulanır.
 
-`victory census` shows this classification without running anything (it
-does not map title DLLs; `victory run` without `--execute` does).
+`translate --validate` bağımsız çeviri yaptığından aşırı boyutlu mesh programları reddeder; sayı `8694/8765` olarak kalır. Bu programlar yalnızca eşleşen pixel shader ile bağlandığında geçerlidir ve ayrı kapıda `71/71` doğrulanır. Sayıyı değiştirmek için pixel bağlamı olmadan keyfi eşleştirme uydurmak gerekir; bu spekülatif olduğundan yapılmaz.
 
-## Shaders
+## Şifreleme ve önbellek
 
-`victory_shader::ir::build` turns a native program into SSA, one
-instruction per machine instruction. `victory_shader::structure` then
-removes EXEC: lane masks become per-lane booleans, wave-wide mask tests
-become per-lane branches, and vector instructions keep a guard only where
-a lane can reach them with its EXEC bit clear. `victory_shader::resource`
-traces each descriptor and scalar memory address to the root parameter it
-comes from (table, heap, root descriptor or constant). A descriptor a
-waterfall loop reads from the first lane (`v_readfirstlane_b32`) is traced
-to the per-lane load or choice that gives each lane its own (a mask's
-`v_cndmask_b32`, or an if/else whose arms each set it: traced on the paths
-the lanes take, from structurisation), and accessed with a non-uniform heap
-index in one pass. `victory translate`
-runs every shader it finds (containers, SGD5 files) through these and
-lists what they cannot handle yet.
+Dönüştürülmüş veri içerik adresli bir önbellekte tutulur; anahtar translator ayarlarının tam parmak izine bağlıdır. Bu yüzden shader davranışını değiştiren bir port soğuk önbellek yeniden derlemesi gerektirir ve ayrı ölçülür. Önbellek, ayarlar ve kayıtlar için varsayılan konum `%LOCALAPPDATA%\victory` olup `VICTORY_HOME` ile değiştirilebilir; tüm yollar `victory_core::ensure_outside_repo` denetiminden geçer.
+
+## Test stratejisi
+
+Platform kodu, başlık dosyaları olmadan test edilebilecek şekilde ayrılmıştır. `tests/fixtures/hle-probe` projeye ait stand-in bir "başlık"tır; yükleme ve HLE testleri bununla çalışır. Gerçek dosya gerektiren testler ortam değişkeninden yol alır ve ayarlanmadığında atlanır; anlık görüntü (snapshot) karşılaştırması yapılmaz, özellikler doğrulanır.
