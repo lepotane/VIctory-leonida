@@ -532,8 +532,126 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         return;
     }
     ask_once_end();
+    if ask_reservation() {
+        ask_by_reservation(ranges);
+        return;
+    }
     ask_ahead(ranges);
     ask_rest(ranges);
+}
+
+/// Whether a submission asks the kernel once per reservation
+/// (`VICTORY_ASK_RESERVATION=1`; off by default — write-watch semantics are
+/// delicate, see Dalga 7's reverted owned-write port).
+/// Based-on: ZigZagBoi1-ScarlettPort@c74db404455acef555256726653ed4fe7f5b0e59
+fn ask_reservation() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ASK_RESERVATION").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// A block already held read-only by our guards, or known view memory: the
+/// kernel keeps no written pages of it and would refuse the question.
+/// Based-on: ZigZagBoi1-ScarlettPort@c74db404455acef555256726653ed4fe7f5b0e59
+fn skip_view(first: usize, last: usize) -> bool {
+    light() && PROTECTED.any(first, last)
+}
+
+/// The reservation holding `page`: its end (in pages) and whether it is
+/// private memory. `None` when Windows does not say.
+/// Based-on: ZigZagBoi1-ScarlettPort@c74db404455acef555256726653ed4fe7f5b0e59
+fn reservation_of(page: usize) -> Option<(usize, bool)> {
+    use windows_sys::Win32::System::Memory::{
+        MemoryRegionInfo, QueryVirtualMemoryInformation, WIN32_MEMORY_REGION_INFORMATION,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut info: WIN32_MEMORY_REGION_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        QueryVirtualMemoryInformation(
+            GetCurrentProcess(),
+            (page * PAGE) as *const _,
+            MemoryRegionInfo,
+            (&raw mut info).cast(),
+            size_of_val(&info),
+            std::ptr::null_mut(),
+        )
+    } != 0;
+    if !ok {
+        return None;
+    }
+    let end = (info.AllocationBase as usize).checked_add(info.RegionSize)? / PAGE;
+    let private = unsafe { info.Anonymous.Flags } & 1 != 0;
+    Some((end, private))
+}
+
+/// Whether `next` joins the group `[first, last)`: close enough by
+/// [`AHEAD_GAP`] or by the smaller of the two sizes, and not past
+/// [`AHEAD_MAX`].
+/// Based-on: ZigZagBoi1-ScarlettPort@c74db404455acef555256726653ed4fe7f5b0e59
+fn joins(first: usize, last: usize, next: (usize, usize)) -> bool {
+    last.max(next.1) - first <= AHEAD_MAX
+        && next.0.saturating_sub(last) <= AHEAD_GAP.max((last - first).min(next.1 - next.0))
+}
+
+/// [`ask_once`] with one kernel question per reservation group.
+/// Based-on: ZigZagBoi1-ScarlettPort@c74db404455acef555256726653ed4fe7f5b0e59
+fn ask_by_reservation(ranges: &[(usize, usize)]) {
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .filter(|&(first, last)| !skip_view(first * PAGE / BLOCK, (last * PAGE).div_ceil(BLOCK)))
+        .collect();
+    pieces.sort_unstable();
+    pieces.dedup();
+    let _all = Asking::hold_all();
+    let (asked, written) = ask_groups(&pieces);
+    note_hot(&written);
+    let mut j = journal_mut();
+    let now = next_asking();
+    j.ahead_asked = now;
+    for (page, parts) in written {
+        j.note(page, parts, now);
+    }
+    j.kept = !ranges.is_empty();
+    j.ahead = asked;
+}
+
+/// Kernel questions over `pieces`, grouped so none crosses a reservation.
+/// Based-on: ZigZagBoi1-ScarlettPort@c74db404455acef555256726653ed4fe7f5b0e59
+fn ask_groups(mut pieces: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<(usize, u16)>) {
+    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    let mut reservation: Option<(usize, bool)> = None;
+    while let Some(&(first, end)) = pieces.first() {
+        if reservation.is_none_or(|(limit, _)| first >= limit) {
+            reservation = reservation_of(first);
+        }
+        let (limit, private) = reservation.unwrap_or((end, true));
+        let mut last = end;
+        let mut n = 1;
+        while let Some(&next) = pieces.get(n) {
+            if last > limit || next.1 > limit || !joins(first, last, next) {
+                break;
+            }
+            last = last.max(next.1);
+            n += 1;
+        }
+        if private && let Some(pages) = kernel_written(first, last) {
+            written.extend(pages);
+            let mut held: Option<(usize, usize)> = None;
+            for &(a, b) in &pieces[..n] {
+                match &mut held {
+                    Some((_, e)) if a <= *e => *e = (*e).max(b),
+                    _ => {
+                        asked.extend(held);
+                        held = Some((a, b));
+                    }
+                }
+            }
+            asked.extend(held);
+        }
+        pieces = &pieces[n..];
+    }
+    (asked, written)
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
@@ -684,7 +802,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     }
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse.)
-    let refused = guarded && light() && PROTECTED.any(first, last);
+    let refused = guarded
+        && light()
+        && (PROTECTED.any(first, last) || (ask_reservation() && skip_view(start / BLOCK, end.div_ceil(BLOCK))));
     let pages = match if refused { None } else { kernel_written(first, last) } {
         Some(pages) => pages,
         None => {
@@ -4737,5 +4857,77 @@ mod many_askers_tests {
         BITS.clear(511);
         assert!(!BITS.all(300, 700) && BITS.all(300, 511) && BITS.all(512, 700));
         assert!(!BITS.all(1 << 40, (1 << 40) + 1), "outside the address space");
+    }
+}
+
+/// Write-watch semantics of the opt-in per-reservation asking: a write after
+/// an asking, and a write in a gap between askings, must be seen.
+/// Based-on: ZigZagBoi1-ScarlettPort@c74db404455acef555256726653ed4fe7f5b0e59
+#[cfg(test)]
+mod by_reservation_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    struct Watched(usize);
+    impl Watched {
+        fn new(pages: usize) -> Watched {
+            let p = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    pages * PAGE,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            } as usize;
+            assert_ne!(p, 0);
+            Watched(p)
+        }
+        fn page(&self, n: usize) -> usize {
+            self.0 + n * PAGE
+        }
+        fn write(&self, n: usize) {
+            unsafe { ((self.page(n) + 8) as *mut u8).write_volatile(1) };
+        }
+    }
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+    fn heard(start: usize, end: usize) -> (u64, Vec<(usize, u64)>) {
+        asked(start, end).or_else(|| writes(start, end, false)).expect("watched")
+    }
+    fn newer(answer: &(u64, Vec<(usize, u64)>), page: usize, since: u64) -> bool {
+        answer.1.iter().any(|&(p, w)| p == page && w > since)
+    }
+
+    #[test]
+    fn a_write_after_a_reservation_asking_is_seen_by_the_next() {
+        let m = Watched::new(4);
+        let ranges = [(m.page(0), m.page(1)), (m.page(2), m.page(4))];
+        ask_by_reservation(&ranges);
+        let (copied, _) = heard(m.page(2), m.page(4));
+        m.write(3);
+        ask_by_reservation(&ranges);
+        let again = heard(m.page(2), m.page(4));
+        assert!(newer(&again, m.page(3) / PAGE, copied), "{again:?} after {copied}");
+        ask_once_end();
+    }
+
+    #[test]
+    fn a_write_in_a_gap_between_reservation_askings_is_not_lost() {
+        let m = Watched::new(5);
+        let ranges = [(m.page(0), m.page(0) + 64), (m.page(4) + 64, m.page(4) + 128)];
+        m.write(2);
+        ask_by_reservation(&ranges);
+        // Only the asked ranges stand as answered, not the gap.
+        assert!(asked(m.page(2), m.page(3)).is_none(), "the gap stands as answered");
+        // A refresh of the gap still hears the write the group's call reset.
+        let (_, gap) = writes(m.page(2), m.page(3), false).expect("watched");
+        assert!(gap.iter().any(|&(p, _)| p == m.page(2) / PAGE));
+        ask_once_end();
     }
 }
