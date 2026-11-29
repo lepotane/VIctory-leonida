@@ -9,6 +9,15 @@ This tag is a source snapshot. It contains no executable or downloadable package
 - English README plus Turkish, Chinese and Russian translations under `docs/`, and architecture/validation/switch/limit documents.
 - Every experimental improvement sits behind a `VICTORY_*` switch. Safe defaults are preserved; evidence for each switch is recorded in `docs/VALIDATION.md` and the wave logs.
 
+## Playing, menus and frame pacing
+
+- **F1** opens the settings menu (DLSS, frame generation, frame-rate cap, HDR, mouse and keyboard); **F3** toggles the statistics panel (FPS/ms, generated frames, GPU/submit/copy-back time, RAM/VRAM). The F1 menu saves to `%LOCALAPPDATA%\victory\victory-settings.txt`, applied over the play settings at every start.
+- Play defaults are DLSS `quality` and frame generation `0` (OFF). The `auto` frame-gen type uses DLSS FG on RTX 40+ and FSR 3 (2X) otherwise. NVIDIA/AMD runtime files are vendor-supplied and are not in this repository (`victory get-dlss`, `victory get-fsr`).
+- NVIDIA Smooth Motion is a driver-level option, off by default. Keep it off together with DLSS/FSR frame generation and below roughly 18-20 base FPS; check the real output FPS with the NVIDIA overlay (Alt+R).
+- The optional mouse-and-keyboard profile (`VICTORY_MNK`) is off by default; when enabled it maps pad inputs to `WASD`, mouse buttons and the other keys listed in the controls document.
+
+Full details: [docs/CONTROLS.md](https://github.com/lepotane/VIctory-leonida/blob/main/docs/CONTROLS.md).
+
 ## Validation summary
 
 Hardware: Ryzen 9 9950X3D + GeForce RTX 4060 Ti 16 GB (driver `621.40`) + 64 GB RAM, Windows 11 x64. Profile: Series-S, 1920x1080 SDR. All numbers come from this project's own wave logs; claims from other projects are not used as measurements.
