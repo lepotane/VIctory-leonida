@@ -1112,17 +1112,24 @@ pub(crate) fn relay() -> bool {
     // them look at title memory right after a submission, which the
     // relay's landing thread may still be writing.
     *ON.get_or_init(|| {
-        let explicit = std::env::var("VICTORY_RELAY");
-        // RDNA 2 cards lose the device a minute or two in with the relay
-        // (RX 6950 XT, RX 6750 XT); RDNA 4 runs with it at about twice the
-        // frame rate. Only the default follows the card; an explicit
-        // VICTORY_RELAY is never overridden.
-        if explicit.is_err() && crate::host::old_amd() {
+        let explicit = std::env::var("VICTORY_RELAY").ok();
+        let old_amd = crate::host::old_amd();
+        if explicit.is_none() && old_amd {
             tracing::warn!("relay off by default on AMD cards of RDNA 2 and older (set VICTORY_RELAY=2 to override)");
-            return false;
         }
-        explicit.map_or(!cfg!(test), |v| v == "1" || v == "2") && !keeps()
+        relay_enabled(explicit.as_deref(), old_amd, cfg!(test)) && !keeps()
     })
+}
+
+/// The relay's default follows the card; an explicit `VICTORY_RELAY` is never
+/// overridden. RDNA 2 cards lose the device a minute or two in with the relay
+/// (RX 6950 XT, RX 6750 XT); RDNA 4 runs with it at about twice the frame rate.
+/// The crate's own tests run without the relay unless they ask for it.
+fn relay_enabled(explicit: Option<&str>, old_amd: bool, in_test: bool) -> bool {
+    match explicit {
+        Some(v) => v == "1" || v == "2",
+        None => !in_test && !old_amd,
+    }
 }
 
 /// The submission being prepared (its number among those started): what
@@ -5968,4 +5975,24 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod relay_default_tests {
+    use super::relay_enabled;
+
+    #[test]
+    fn old_amd_relay_is_off_only_when_unset() {
+        assert!(!relay_enabled(None, true, false));
+        assert!(relay_enabled(Some("1"), true, false));
+        assert!(relay_enabled(Some("2"), true, false));
+        assert!(!relay_enabled(Some("0"), true, false));
+        assert!(relay_enabled(None, false, false));
+    }
+
+    #[test]
+    fn test_runs_keep_the_relay_off_unless_asked() {
+        assert!(!relay_enabled(None, false, true));
+        assert!(relay_enabled(Some("2"), false, true));
+    }
 }
