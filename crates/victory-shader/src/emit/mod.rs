@@ -898,7 +898,7 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     let first = emit_once(c, native, p, st, io, res);
     if !matches!(first, Err(ShaderError::Unsupported { .. })) || !loops_wave(native) {
-        return first;
+        return last_wide(c, native, p, st, io, res, first);
     }
     LOOPS_OFF.with(|off| off.set(true));
     let again = emit_once(c, native, p, st, io, res);
@@ -910,6 +910,37 @@ pub fn emit(
             }
             Ok(shader)
         }
+        Err(_) => last_wide(c, native, p, st, io, res, first),
+    }
+}
+
+/// `VICTORY_WAVE_WIDE=last`: one more pass for a compute program every other form,
+/// retry and split refused. The wave-wide form runs only in this pass, so programs
+/// another form takes keep their barrier-free translation.
+fn last_wide(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    first: Result<HostShader, ShaderError>,
+) -> Result<HostShader, ShaderError> {
+    if !matches!(&first, Err(ShaderError::Unsupported { .. }))
+        || native.stage != HwStage::Cs
+        || !std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "last")
+    {
+        return first;
+    }
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WIDE_LAST.set(self.0);
+        }
+    }
+    let _restore = Restore(WIDE_LAST.replace(true));
+    match emit_once(c, native, p, st, io, res) {
+        Ok(shader) => Ok(shader),
         Err(_) => first,
     }
 }
@@ -917,6 +948,8 @@ pub fn emit(
 thread_local! {
     /// [`emit`]'s second try: [`loops_wave`] off.
     static LOOPS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`emit`]'s `VICTORY_WAVE_WIDE=last` pass, after every other form refused.
+    static WIDE_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// One try of [`emit`].
@@ -1060,7 +1093,13 @@ fn emit_once(
                 [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
                     | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
             );
-        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
+        // `VICTORY_WAVE_WIDE=last`: the switch's defaults as when it is unset; the
+        // wave-wide form is tried once more by [`last_wide`] after everything else.
+        let last = wide_option.as_ref().is_some_and(|v| v == "last") && WIDE_LAST.get();
+        let wide_on = wide_option
+            .as_ref()
+            .filter(|v| *v != "last")
+            .map_or(scene_kernel, |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().
@@ -1192,6 +1231,27 @@ fn emit_once(
                 }
             }
         }
+        // `VICTORY_WAVE_WIDE=last`: the wave-wide form, but only for a program every form
+        // above refused. This tree's `widen` takes one console wave per group (a group of
+        // several waves is still refused, as with `=1`); the multi-wave half-meet form of
+        // the source fork does not exist here. Runs only in [`last_wide`]'s final pass.
+        if last && !wide_on {
+            let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+            let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
+            let bases = [
+                deep.as_ref().map(|f| &f.0),
+                forms[1].1.as_ref().map(|f| &f.0),
+                forms[0].1.as_ref().map(|f| &f.0),
+                Some(p),
+            ];
+            if let Some(base) = bases.into_iter().flatten().next() {
+                let again = widen(c, native, base, why, false);
+                report("wave-wide branches (last)", &again);
+                if done(&again) {
+                    return again.map(|(shader, _)| shader);
+                }
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
@@ -1200,7 +1260,7 @@ fn emit_once(
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
                 && what == lower::LANE_MASK
-                && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
+                && (std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") || WIDE_LAST.get()) =>
         {
             let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false);
             match again {
