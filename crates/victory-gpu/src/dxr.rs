@@ -127,6 +127,27 @@ fn refit_period() -> u32 {
     })
 }
 
+/// Maximum acceleration-structure descriptions replayed in one submission.
+/// Hundreds of native builds in a single command list keep the GPU busy past
+/// the driver's TDR window (observed as 410 builds, `0x887A0004` -> TDR); the
+/// remainder stays in `DxrState::pending_ops` for later submissions.
+const DEFAULT_AS_BATCH: usize = 16;
+
+fn parse_as_batch(raw: Option<&str>) -> usize {
+    match raw.and_then(|v| v.trim().parse::<usize>().ok()) {
+        // 0 opts out of batching for A/B comparisons: the original behaviour
+        // replayed every queued description in one submission.
+        Some(0) => usize::MAX,
+        Some(n) => n,
+        None => DEFAULT_AS_BATCH,
+    }
+}
+
+fn as_batch_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| parse_as_batch(std::env::var("VICTORY_DXR_BATCH").ok().as_deref()))
+}
+
 /// Whether a topology-matching structure may be refitted in place instead of
 /// being rebuilt, and whether an unchanged source is skipped entirely.
 fn refit_enabled() -> bool {
@@ -2369,6 +2390,9 @@ struct DxrState {
     last_gpu_liveness_epoch: u64,
     last_readback_epoch: u64,
     pending_compactions: Vec<PendingCompact>,
+    /// Host descriptions not yet replayed. A submission takes only the first
+    /// `as_batch_limit()`; the rest survive here in arrival order.
+    pending_ops: VecDeque<HostOp>,
     cross_queue: Option<CrossQueue>,
 }
 
@@ -2394,6 +2418,7 @@ impl Default for DxrState {
             last_gpu_liveness_epoch: 0,
             last_readback_epoch: 0,
             pending_compactions: Vec::new(),
+            pending_ops: VecDeque::new(),
             cross_queue: None,
         }
     }
@@ -4029,9 +4054,24 @@ pub(crate) fn prepare_list_op(list: &crate::host::HostList, op: &DxrOp) {
     }
 }
 
+/// Copies the oldest `limit` descriptions without removing them. The caller
+/// commits them only after the list closes, so a failed submission retries the
+/// same prefix instead of dropping it.
+fn clone_batch(pending: &VecDeque<HostOp>, limit: usize) -> Vec<HostOp> {
+    pending.iter().take(limit).cloned().collect()
+}
+
+/// Removes the descriptions that have been replayed into a closed list.
+fn consume_batch(pending: &mut VecDeque<HostOp>, count: usize) {
+    let n = count.min(pending.len());
+    let _ = pending.drain(..n);
+}
+
 /// Replays the bridge's queued descriptions on the submission thread. The
 /// host list carrying these builds is appended after the title's lists in the
-/// same submission, so every guest producer has finished recording.
+/// same submission, so every guest producer has finished recording. Only a
+/// bounded prefix is recorded here; the rest stay queued for the next
+/// submission, preserving order and never dropping a description.
 pub(crate) fn record_submission(
     lists: &mut Vec<Option<ID3D12CommandList>>,
     fence: u64,
@@ -4040,13 +4080,21 @@ pub(crate) fn record_submission(
     if !enabled() || GATE.ensure().is_err() {
         return false;
     }
-    let mut ops = list_ops;
-    let _ = submit_queued(|_, op| ops.push(op));
+    let mut incoming = list_ops;
+    let _ = submit_queued(|_, op| incoming.push(op));
     let mut guard = lock_runtime();
     let Some(state) = guard.as_mut() else { return false };
-    if ops.is_empty() && state.pending_compactions.is_empty() {
+    // One persistent FIFO for both the lists' ops and the bridge queue. The
+    // batching limit changes only how much of it reaches the card at once.
+    state.pending_ops.extend(incoming);
+    let limit = as_batch_limit();
+    let batch = clone_batch(&state.pending_ops, limit);
+    let batch_len = batch.len();
+    let deferred = state.pending_ops.len().saturating_sub(batch_len);
+    if batch.is_empty() && state.pending_compactions.is_empty() {
         return false;
     }
+    let began = rt_trace().then(std::time::Instant::now);
     let device = state.core.as_ref().unwrap().device.clone();
     // Command allocators are reused only after their fence has completed.
     let Some(allocator) = (unsafe {
@@ -4131,7 +4179,7 @@ pub(crate) fn record_submission(
         bump(STAT_COMPACTED);
     }
     let mut blas_built = false;
-    for op in ops {
+    for op in batch {
         let outcome = match op {
             HostOp::BuildBlas { dest, flags, geometries, .. } => {
                 let res = replay_blas(state, &list4, dest, flags, geometries, &mut sub);
@@ -4157,11 +4205,19 @@ pub(crate) fn record_submission(
                 res
             }
             HostOp::Copy { .. } => {
+                // The title already performs this copy in dual-run mode.
                 bump(STAT_COPIES);
                 Ok(())
             }
             HostOp::ExtractStatic { dest, size } => {
-                replay_static_extract(state, &list4, dest, size, &mut sub)
+                let res = replay_static_extract(state, &list4, dest, size, &mut sub);
+                if res.is_ok() {
+                    // This path records a real native build and a compact
+                    // query; without this the list would never be submitted.
+                    blas_built = true;
+                    any_built = true;
+                }
+                res
             }
         };
         if let Err(e) = outcome {
@@ -4169,7 +4225,21 @@ pub(crate) fn record_submission(
             bump(STAT_SKIPPED);
         }
     }
+    if let Some(began) = began {
+        tracing::info!(
+            target: "victory_gpu::dxr",
+            fence,
+            ops = batch_len,
+            deferred,
+            cap = limit,
+            elapsed_us = began.elapsed().as_micros(),
+            "dxr: acceleration-structure submission batch"
+        );
+    }
     if !any_built {
+        // Nothing was recorded, so these descriptions have been handled on
+        // this path and must not be replayed on the next submission.
+        consume_batch(&mut state.pending_ops, batch_len);
         return false;
     }
     dxr_uav_barrier(&list4, list7.as_ref());
@@ -4192,6 +4262,9 @@ pub(crate) fn record_submission(
         return false;
     }
     let Ok(cmd) = list.cast::<ID3D12CommandList>() else { return false };
+    // Only now, with the list closed, is the batch committed. Failures above
+    // leave the prefix queued so no description is ever silently lost.
+    consume_batch(&mut state.pending_ops, batch_len);
     lists.push(Some(cmd));
     state.pending.push(sub);
     true
@@ -4454,6 +4527,105 @@ mod tests {
         assert!(tlas_srv(0x1000).is_none());
         assert!(empty_tlas_srv().is_none());
         log_stats(60.0);
+    }
+
+    fn copy_ops(count: usize) -> Vec<HostOp> {
+        (0..count)
+            .map(|i| HostOp::Copy {
+                dest: i as u64,
+                source: 0,
+                mode: 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn as_batch_parser_defaults_and_accepts_overrides() {
+        assert_eq!(parse_as_batch(None), DEFAULT_AS_BATCH);
+        assert_eq!(parse_as_batch(Some("25")), 25);
+        assert_eq!(parse_as_batch(Some(" 32 ")), 32);
+        assert_eq!(parse_as_batch(Some("0")), usize::MAX);
+        assert_eq!(parse_as_batch(Some("-1")), DEFAULT_AS_BATCH);
+        assert_eq!(parse_as_batch(Some("nope")), DEFAULT_AS_BATCH);
+    }
+
+    #[test]
+    fn hundred_ops_replay_in_four_batches_with_no_loss_or_reordering() {
+        let expected = copy_ops(100);
+        let mut pending: VecDeque<HostOp> = expected.iter().cloned().collect();
+        let mut replayed = Vec::new();
+        let mut sizes = Vec::new();
+        loop {
+            let batch = clone_batch(&pending, 25);
+            if batch.is_empty() {
+                break;
+            }
+            sizes.push(batch.len());
+            replayed.extend(batch.iter().cloned());
+            consume_batch(&mut pending, batch.len());
+        }
+        assert_eq!(sizes, vec![25, 25, 25, 25]);
+        assert_eq!(replayed, expected);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn mixed_build_and_tlas_ops_keep_their_order_across_batches() {
+        let expected: Vec<HostOp> = (0..100)
+            .map(|i| match i % 4 {
+                0 => HostOp::BuildBlas {
+                    dest: i,
+                    flags: 0,
+                    geometries: Vec::new(),
+                    postbuild: Vec::new(),
+                },
+                1 => HostOp::BuildTlas {
+                    dest: i,
+                    flags: 0,
+                    instances: 1,
+                    instance_descs: 0x1000,
+                    postbuild: Vec::new(),
+                },
+                2 => HostOp::Copy {
+                    dest: i,
+                    source: 0,
+                    mode: 0,
+                },
+                _ => HostOp::ExtractStatic {
+                    dest: i,
+                    size: 0x1000,
+                },
+            })
+            .collect();
+        let mut pending: VecDeque<HostOp> = expected.iter().cloned().collect();
+        let mut replayed = Vec::new();
+        let mut sizes = Vec::new();
+        while let Some(batch) = {
+            let batch = clone_batch(&pending, 16);
+            (!batch.is_empty()).then_some(batch)
+        } {
+            sizes.push(batch.len());
+            replayed.extend(batch.iter().cloned());
+            consume_batch(&mut pending, batch.len());
+        }
+        assert_eq!(
+            sizes,
+            vec![16; 6].into_iter().chain([4]).collect::<Vec<_>>()
+        );
+        assert_eq!(replayed, expected);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn a_failed_submission_retries_the_same_prefix() {
+        let mut pending: VecDeque<HostOp> = copy_ops(3).into();
+        let attempted = clone_batch(&pending, 16);
+        // Close failed: consume_batch is deliberately not called.
+        let retry = clone_batch(&pending, 16);
+        assert_eq!(attempted, retry);
+        assert_eq!(pending.len(), 3);
+        consume_batch(&mut pending, attempted.len());
+        assert!(pending.is_empty());
     }
 
     #[test]
