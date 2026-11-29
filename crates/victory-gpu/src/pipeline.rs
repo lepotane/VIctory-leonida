@@ -332,7 +332,10 @@ fn bvh_input(hash: &str) -> bool {
 #[cfg(windows)]
 pub(crate) fn bvh_input_skipped(this: This) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_INPUT_SKIP").is_none_or(|v| v != "0"));
+    // Opt-in: the 4060 Ti A/B gain was within run-to-run noise, so the
+    // upstream default (on) is not taken until it is reproduced on a slower
+    // GPU where dispatch overhead dominates.
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_INPUT_SKIP").is_some_and(|v| v == "1"));
     if !on || this.is_null() {
         return false;
     }
