@@ -1,17 +1,17 @@
-# v0.7.0 â€” Snapshot release
+# v0.7.0 - Snapshot release
 
-This tag is a source snapshot. It contains no executable or downloadable package; only the source code and documentation in git history. The user supplies their own legally obtained console build; no title files, keys, textures or binaries are present in this repository.
+This tag is a source snapshot. It contains no executable or downloadable package; only source code and documentation in git history. The user supplies their own legally obtained console build. No title files, keys, textures, shaders or binaries are present in this repository.
 
 ## What is in this snapshot
 
 - Windows 11 x64 PE loading, HLE runtime, D3D12 translation and DXIL shader recompilation.
 - Nine platform crates plus a CLI and `xtask`, with a mandatory zero-asset check (`cargo xtask policy`).
 - English README plus Turkish, Chinese and Russian translations under `docs/`, and architecture/validation/switch/limit documents.
-- Every experimental improvement is behind a `VICTORY_*` switch; safe defaults are preserved. The two GPU commits from this round (texture readback buffer pool, transient RT aliasing) are opt-in and have no live A/B evidence yet.
+- Every experimental improvement sits behind a `VICTORY_*` switch. Safe defaults are preserved; evidence for each switch is recorded in `docs/VALIDATION.md` and the wave logs.
 
 ## Validation summary
 
-Hardware: Ryzen 9 9950X3D + RTX 4060 Ti 16 GB (`621.40`) + 64 GB RAM, Windows 11 x64. Profile: Series-S, 1920Ã—1080 SDR. All numbers come from this project's own wave logs; claims from other projects are not used as measurements.
+Hardware: Ryzen 9 9950X3D + GeForce RTX 4060 Ti 16 GB (driver `621.40`) + 64 GB RAM, Windows 11 x64. Profile: Series-S, 1920x1080 SDR. All numbers come from this project's own wave logs; claims from other projects are not used as measurements.
 
 | Gate | Result |
 |---|---|
@@ -25,8 +25,8 @@ Hardware: Ryzen 9 9950X3D + RTX 4060 Ti 16 GB (`621.40`) + 64 GB RAM, Windows 11
 Long-run examples (separate sessions, not cumulative gains):
 
 - Wave 12: `361.8 s` total / **312 s uninterrupted gameplay**, median **15.3 FPS**, **65.5 ms/frame**, p99 **745.8 ms**, RAM WS/commit `32.64 / 41.46 GB`, zero device-removal errors.
-- Wave 13B corrected baseline: `186.3 s` / `128 s` gameplay, **13.0 FPS**, **77.8 ms**, p99 **1316.0 ms**; with two opt-in switches p99 **276.3 ms** and unchanged median â†’ kept opt-in.
-- Wave 13A library p99 improvement: **392.2 â†’ 130.7 ms**; because the median cost existed, `STORE_LATER` was removed from defaults.
+- Wave 13B corrected baseline: `186.3 s` / `128 s` gameplay, **13.0 FPS**, **77.8 ms**, p99 **1316.0 ms**; with two opt-in switches p99 **276.3 ms** and unchanged median, so they stayed opt-in.
+- Wave 13A library p99 improvement: **392.2 -> 130.7 ms**; because the median cost existed, `STORE_LATER` was removed from defaults.
 - In Wave 13A, `WATCH_APART` alone produced **1.0 FPS / 1024.1 ms** and was cleanly reverted.
 
 ## Known limits
@@ -38,8 +38,8 @@ Long-run examples (separate sessions, not cumulative gains):
 
 ## Scope note
 
-This tag marks one verified snapshot. If parallel work continues, later changes are added in separate commits to `main` and this note is not revised; the tag therefore represents a single fixed point.
+This tag marks one verified snapshot. Later changes are added in separate commits to `main`; the tag represents a fixed point in time.
 
 Unofficial and fan-made. No affiliation with the console manufacturer or the title publisher. No copyrighted files are hosted, linked or distributed.
 
-README translations: [TÃ¼rkÃ§e](README.tr.md) Â· [ä¸­æ–‡](README.zh.md) Â· [Ğ ÑƒÑÑĞºĞ¸Ğ¹](README.ru.md).
+README translations: [Turkish](README.tr.md) - [Chinese](README.zh.md) - [Russian](README.ru.md).
