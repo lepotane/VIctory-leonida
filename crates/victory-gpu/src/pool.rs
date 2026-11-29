@@ -571,7 +571,24 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// back but still rest ([`REST`]), and free space split into ranges too small
 /// for the next texture, are not counted (`trustno1@7fb6676`, issue #1496).
 pub(crate) fn texture_room() -> u64 {
-    free_bytes(&lock(&TEXTURES))
+    let pool = lock(&TEXTURES);
+    if exact_room() {
+        free_bytes(&pool)
+    } else {
+        (pool.blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+    }
+}
+
+/// `VICTORY_TEXTURE_ROOM_EXACT=1` credits only the free ranges that exist now
+/// (`trustno1@7fb6676`). Opt-in: this tree's clean-base A/B did not prove a
+/// neutral-or-better median FPS for the default-on change, so the old block
+/// count is kept as the default.
+fn exact_room() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("VICTORY_TEXTURE_ROOM_EXACT").is_ok_and(|v| v.trim() == "1"));
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("VICTORY_TEXTURE_ROOM_EXACT={on}: credit only free ranges to the texture budget"));
+    on
 }
 
 /// The free ranges of the blocks now, excluding pieces that still rest and

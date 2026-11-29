@@ -155,7 +155,10 @@ struct Card {
 /// freeing the windows' room changes residency, which needs its own A/B.
 fn arena_budget() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_ARENA_BUDGET").is_ok_and(|v| v.trim() == "1"))
+    let on = *ON.get_or_init(|| std::env::var("VICTORY_ARENA_BUDGET").is_ok_and(|v| v.trim() == "1"));
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("VICTORY_ARENA_BUDGET={on}: arenas counted apart from the windows"));
+    on
 }
 
 /// Bytes alive of the card sides of title-memory arenas when they have their

@@ -1865,7 +1865,10 @@ pub(crate) fn by_address_room(budget: u64, used: u64, len: u64) -> bool {
 /// where ray-tracing structures live, which needs its own A/B evidence.
 fn arena_line() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_ARENA_LINE").is_ok_and(|v| v.trim() == "1"))
+    let on = *ON.get_or_init(|| std::env::var("VICTORY_ARENA_LINE").is_ok_and(|v| v.trim() == "1"));
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("VICTORY_ARENA_LINE={on}: arenas held to the texture queue's line"));
+    on
 }
 
 #[cfg(any(windows, test))]
@@ -2243,6 +2246,13 @@ pub(crate) fn let_go_idle() {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
+    // `card_spills` is only asked under PC pressure; log the setting anyway
+    // so an A/B can prove which value was in force.
+    static PRESSURE_SAID: std::sync::Once = std::sync::Once::new();
+    PRESSURE_SAID.call_once(|| {
+        let percent = std::env::var("VICTORY_PRESSURE_CARD_PERCENT").ok();
+        tracing::info!("VICTORY_PRESSURE_CARD_PERCENT={:?}: idle release from a full card", percent);
+    });
     // Copies replaced by ones with more levels, as any let go.
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
