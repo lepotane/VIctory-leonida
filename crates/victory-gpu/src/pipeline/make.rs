@@ -300,15 +300,65 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         let frame = crate::frame::current();
         p.asked_frame.store(frame, Ordering::Relaxed);
         start(p, REQUESTED);
-        if p.graphics.is_none() && compute_waits() {
+        if p.graphics.is_none() && compute_waits() && compute_room(frame) {
             // Made here, or waited for while a worker makes it. A dispatch
             // that misses its budget is not drawn again in a later frame.
+            let began = Instant::now();
             p.make();
+            compute_spent(frame, began.elapsed());
         } else {
             wait(p, frame);
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// The total time a frame may spend waiting for its compute pipelines
+/// (`VICTORY_PIPELINE_COMPUTE_WAIT_MS`, default 3000 ms). Past it a dispatch
+/// waits within the ordinary per-frame budget and the workers make the
+/// pipeline, so a single prologue frame cannot block the title's 30 s
+/// watchdog by making dozens of compute programs one after another.
+/// Based-on: trustno1/VIctory-NVIDIA@88244e8
+fn compute_waits_most() -> Duration {
+    static MOST: OnceLock<Duration> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let ms = std::env::var("VICTORY_PIPELINE_COMPUTE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(3000);
+        Duration::from_millis(ms)
+    })
+}
+
+/// The frame [`compute_spent`] accounts for, and what its dispatches have
+/// waited for compute pipelines so far. A new frame starts a new budget.
+static COMPUTE_SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+
+/// Whether a dispatch of `frame` may still wait for its compute pipeline
+/// until it is made. Based-on: trustno1/VIctory-NVIDIA@88244e8
+fn compute_room(frame: u64) -> bool {
+    let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    if spent.0 != frame {
+        *spent = (frame, Duration::ZERO);
+    }
+    spent.1 < compute_waits_most()
+}
+
+/// `took` was waited by a dispatch of `frame` for its compute pipeline.
+/// Based-on: trustno1/VIctory-NVIDIA@88244e8
+fn compute_spent(frame: u64, took: Duration) {
+    let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    if spent.0 != frame {
+        *spent = (frame, Duration::ZERO);
+    }
+    spent.1 += took;
+    if spent.1 >= compute_waits_most() && spent.1 - took < compute_waits_most() {
+        tracing::info!(
+            frame,
+            waited_ms = spent.1.as_millis() as u64,
+            "compute pipelines: this frame waited its most for them; the rest are made by the workers"
+        );
+    }
 }
 
 /// Whether a dispatch waits for its compute pipeline until it is made,

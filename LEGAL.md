@@ -46,3 +46,13 @@ This project is licensed under the **GNU General Public License v3.0 or later** 
 BECAUSE THE PROGRAM IS LICENSED FREE OF CHARGE, THERE IS NO WARRANTY FOR THE PROGRAM, TO THE EXTENT PERMITTED BY APPLICABLE LAW. EXCEPT WHEN OTHERWISE STATED IN WRITING THE COPYRIGHT HOLDERS AND/OR OTHER PARTIES PROVIDE THE PROGRAM **"AS IS"** WITHOUT WARRANTY OF ANY KIND, EITHER EXPRESSED OR IMPLIED, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE. THE ENTIRE RISK AS TO THE QUALITY AND PERFORMANCE OF THE PROGRAM IS WITH YOU.
 
 IN NO EVENT SHALL ANY COPYRIGHT HOLDER, AUTHOR, OR MAINTAINER BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES ARISING IN ANY WAY OUT OF THE USE OR INABILITY TO USE THIS SOFTWARE.
+
+## 7. Upstream Code Attribution (port credits)
+
+Ported code keeps its `Based-on: <repo>@<sha>` trail in the commit message. Credits to date:
+
+| Port | Upstream (GPL-3.0 unless noted) | Commit | What was taken |
+|---|---|---|---|
+| Dalga 6 — compute pipeline wait ceiling | `trustno1-coder/VIctory-NVIDIA` (mirror `git.gtahub.st/github/trustno1-coder--VIctory-NVIDIA`) | `88244e8` | Per-frame 3 s total compute-pipeline wait budget (`VICTORY_PIPELINE_COMPUTE_WAIT_MS`) in `crates/victory-gpu/src/pipeline/make.rs`, adapted to this tree's `wait`/`compute_waits` structure. |
+
+Reference-only forks consulted during Dalga 6 (no code copied): `Marvisak/VIctory`, `realblastex/flamingo`, `LoverCatys/ruff-lab`, `uiliannn/VItoriaBr`, `DoubleGhosty/cool_fox`, `Belobug/VIctory-Belobug-AMD`, `maren-halv/VIctory-DXR`, `XaviFortes/VIctory-RDNA` (all GPL-3.0). `voidopcode/vilocity` and `crossducking/RAZDA4A-XEN` were cloned for reference only; their code and prebuilt binaries were not copied into this repository.
