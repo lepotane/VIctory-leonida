@@ -406,9 +406,28 @@ pub(crate) fn has_twin(this: This) -> bool {
     if !crate::alias_rt::on() {
         return hosted(this, true).and_then(|made| made.1).is_some();
     }
+    if !lazy_twins() {
+        // Made at the first question, so no sync into the twin is skipped: a
+        // twin made later started from stale content (block artifacts).
+        return ensure_twin(this).is_some();
+    }
     let r = resource(this);
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     made.as_ref().is_some_and(|(_, twin)| twin.is_some())
+}
+
+/// `VICTORY_LAZY_TWINS=1`: a depth texture's colour twin is made only when a
+/// view first needs it, and syncs into it are skipped until then. Default off
+/// in this tree's aliasing path so the twin exists before any sync.
+#[cfg(windows)]
+fn lazy_twins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lazy_twins_from(std::env::var_os("VICTORY_LAZY_TWINS").as_deref()))
+}
+
+/// An explicit `=1` is the only way to keep the old lazy creation.
+fn lazy_twins_from(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
 }
 
 /// Ensures title texture `this`'s depth-UAV colour twin is allocated if
@@ -5148,5 +5167,19 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod twin_timing_tests {
+    use super::lazy_twins_from;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn depth_twin_is_made_at_the_first_question_by_default() {
+        assert!(!lazy_twins_from(None));
+        assert!(!lazy_twins_from(Some(OsStr::new("0"))));
+        assert!(!lazy_twins_from(Some(OsStr::new("2"))));
+        assert!(lazy_twins_from(Some(OsStr::new("1"))));
     }
 }
