@@ -55,6 +55,7 @@ fn build() -> [u8; 32] {
             );
         }
         let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
+        bytes.extend_from_slice(&victory_shader::TRANSLATOR_VERSION.to_le_bytes());
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
@@ -84,6 +85,9 @@ fn build() -> [u8; 32] {
             "VICTORY_THREAD_TICKET",
             "VICTORY_WATER_TILE_SLOTS",
             "VICTORY_BVH_MISS",
+            // The exact rewrites of `victory_shader::emit::cost`.
+            "VICTORY_MINMAX_NONZERO",
+            "VICTORY_MED3_CLAMP",
             // Which inline-query form a trace program takes. Both the mode
             // and the A/B switch change the emitted DXIL, so an entry made
             // with one form must not be served to a run with the other.

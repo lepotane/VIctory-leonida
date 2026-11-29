@@ -18,6 +18,11 @@ pub mod resource;
 pub mod spill;
 pub mod structure;
 
+/// Translator form family, mirrored in the shader cache key alongside this
+/// crate's source hash. 7 paired the wave forms; 8 added the exact float
+/// max/min/median rewrites and two-term address lowering.
+pub const TRANSLATOR_VERSION: u32 = 8;
+
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
 pub use native::{
