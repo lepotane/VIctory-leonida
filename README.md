@@ -112,6 +112,19 @@ $env:VICTORY_GAME_DIR = 'D:\my-own-files\build'
 
 ---
 
+## 🎮 Controls, menus and frame pacing
+
+| ⌨️ Control | 🧾 What it does |
+|---|---|
+| **F1** | Settings menu (DLSS, frame generation, caps, HDR, mouse and keyboard) |
+| **F3** | Statistics panel: FPS/ms, generated frames, GPU/submit/copy-back time, RAM/VRAM |
+| **Alt+R** | NVIDIA overlay, real output FPS |
+| **Mouse and keyboard** | Optional profile (`VICTORY_MNK`), off by default |
+
+> 🎛️ The F1 menu saves to `%LOCALAPPDATA%\victory\victory-settings.txt`, applied over the play settings at every start. Defaults: DLSS `quality`, frame generation `0` (OFF); the `auto` frame-gen type picks DLSS FG on RTX 40+ and FSR 3 (2X) otherwise. NVIDIA/AMD runtime files are vendor-supplied, not in this repo (`victory get-dlss`, `victory get-fsr`). Smooth Motion is a driver-level NVIDIA option: keep it off with frame generation and below roughly 18-20 base FPS. Full details: [docs/CONTROLS.md](docs/CONTROLS.md).
+
+---
+
 ## ✅ Validation gates
 
 ```powershell
@@ -194,6 +207,7 @@ A new optimization becomes a default only when alternating A/B runs on the same 
 | 📄 Document | 🧾 Contents |
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | Layers, import resolution, shader pipeline, cache |
+| [docs/CONTROLS.md](docs/CONTROLS.md) | F1 menu, F3 panel, DLSS/FSR 3, Smooth Motion, mouse and keyboard |
 | [docs/VALIDATION.md](docs/VALIDATION.md) | Gates, measurement method, wave-by-wave raw results |
 | [docs/SWITCHES.md](docs/SWITCHES.md) | Opt-in switches, defaults, hardware decisions |
 | [docs/KNOWN-LIMITS.md](docs/KNOWN-LIMITS.md) | Open risks and NO-GO decisions |

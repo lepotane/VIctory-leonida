@@ -112,6 +112,19 @@ $env:VICTORY_GAME_DIR = 'D:\my-own-files\build'
 
 ---
 
+## 🎮 Kontroller, menüler ve kare zamanlama
+
+| ⌨️ Kontrol | 🧾 Ne yapar |
+|---|---|
+| **F1** | Ayar menüsü (DLSS, çerçeve üretimi, sınırlar, HDR, fare ve klavye) |
+| **F3** | İstatistik paneli: FPS/ms, üretilen kareler, GPU/submit/copy-back süresi, RAM/VRAM |
+| **Alt+R** | NVIDIA katmanı, gerçek çıktı FPS |
+| **Fare ve klavye** | İsteğe bağlı profil (`VICTORY_MNK`), varsayılan kapalı |
+
+> 🎛️ F1 menüsü `%LOCALAPPDATA%\victory\victory-settings.txt` dosyasına kaydeder; her başlangıçta oyun ayarlarının üstüne uygulanır. Varsayılanlar: DLSS `quality`, çerçeve üretimi `0` (OFF); `auto` çerçeve üretimi tipi RTX 40+ üzerinde DLSS FG, aksi halde FSR 3 (2X) seçer. NVIDIA/AMD çalışma zamanı dosyaları satıcılar tarafından sağlanır, depoda yoktur (`victory get-dlss`, `victory get-fsr`). Smooth Motion sürücü seviyesinde bir NVIDIA seçeneğidir: çerçeve üretimiyle birlikte ve yaklaşık 18-20 temel FPS altında kapalı tutulmalıdır. Ayrıntılar: [docs/CONTROLS.md](CONTROLS.md).
+
+---
+
 ## ✅ Doğrulama kapıları
 
 ```powershell
@@ -194,6 +207,7 @@ Yeni bir optimizasyon, aynı donanım ve aynı sahne penceresinde alternatif A/B
 | 📄 Belge | 🧾 İçerik |
 |---|---|
 | [architecture.md](architecture.md) | Katmanlar, import çözümü, shader hattı, önbellek |
+| [CONTROLS.md](CONTROLS.md) | F1 menüsü, F3 paneli, DLSS/FSR 3, Smooth Motion, fare ve klavye |
 | [VALIDATION.md](VALIDATION.md) | Kapılar, ölçüm yöntemi, dalga dalga ham sonuçlar |
 | [SWITCHES.md](SWITCHES.md) | Opt-in anahtarlar, varsayılanlar, donanım kararları |
 | [KNOWN-LIMITS.md](KNOWN-LIMITS.md) | Açık riskler ve NO-GO kararları |

@@ -112,6 +112,19 @@ $env:VICTORY_GAME_DIR = 'D:\my-own-files\build'
 
 ---
 
+## 🎮 控制、菜单与帧节奏
+
+| ⌨️ 控制 | 🧾 作用 |
+|---|---|
+| **F1** | 设置菜单（DLSS、帧生成、帧率上限、HDR、鼠标与键盘） |
+| **F3** | 统计面板：FPS/ms、生成的帧、GPU/submit/copy-back 耗时、RAM/VRAM |
+| **Alt+R** | NVIDIA 覆盖层，显示真实输出 FPS |
+| **鼠标与键盘** | 可选配置（`VICTORY_MNK`），默认关闭 |
+
+> 🎛️ F1 菜单保存到 `%LOCALAPPDATA%\victory\victory-settings.txt`，每次启动时叠加在游玩设置之上。默认值：DLSS `quality`，帧生成 `0` (OFF)；`auto` 帧生成类型在 RTX 40+ 上选择 DLSS FG，否则选择 FSR 3 (2X)。NVIDIA/AMD 运行时文件由各自供应商提供，仓库中不含（`victory get-dlss`、`victory get-fsr`）。Smooth Motion 是驱动级 NVIDIA 选项：与帧生成同时开启时、以及基础 FPS 低于约 18-20 时，应保持关闭。详情：[docs/CONTROLS.md](CONTROLS.md)。
+
+---
+
 ## ✅ 验证关卡
 
 ```powershell
@@ -194,6 +207,7 @@ cargo xtask policy
 | 📄 文档 | 🧾 内容 |
 |---|---|
 | [architecture.md](architecture.md) | 分层、导入解析、着色器管线、缓存 |
+| [CONTROLS.md](CONTROLS.md) | F1 菜单、F3 面板、DLSS/FSR 3、Smooth Motion、鼠标与键盘 |
 | [VALIDATION.md](VALIDATION.md) | 关卡、测量方法、逐轮原始结果 |
 | [SWITCHES.md](SWITCHES.md) | opt-in 开关、默认值、硬件决策 |
 | [KNOWN-LIMITS.md](KNOWN-LIMITS.md) | 开放风险与 NO-GO 决策 |
