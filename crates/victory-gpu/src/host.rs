@@ -499,6 +499,13 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Pressure-only retirement of idle host lists and oversized fetch buffers.
+/// A process-wide opt-out for matched measurements (`VICTORY_IDLE_RECLAIM=0`).
+fn idle_reclaim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_IDLE_RECLAIM").is_none_or(|v| v != "0"))
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
@@ -524,6 +531,9 @@ fn sweep() {
     crate::book::check();
     crate::residency::refresh();
     if crate::residency::pressured() {
+        if idle_reclaim() {
+            crate::list::trim_idle(now);
+        }
         trim_spare_chunks();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
@@ -2122,6 +2132,13 @@ fn scratch_pool() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_POOL").is_none_or(|v| v != "0"))
 }
 
+/// Whether a list gives its scratch chunks back as soon as its submission
+/// lands (`VICTORY_SCRATCH_AT_LANDING=0`: at its reset, as before).
+fn scratch_at_landing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_AT_LANDING").is_none_or(|v| v != "0"))
+}
+
 /// Whether [`HostList::upload`] reuses pooled `L0 WRITE_BACK` / scratch
 /// upload buffers (`VICTORY_SHARED_POOL=1`; off by default to avoid stale
 /// copy-region state on character and texture uploads).
@@ -2550,6 +2567,29 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
+/// [`give_chunks`] for a list whose submission has landed but which is reset
+/// only after the bury lag: the chunks the spare pool takes go there now, the
+/// others stay with the list and are freed at its reset as before.
+fn spare_what_fits(chunks: Vec<(Chunk, u64)>) -> Vec<(Chunk, u64)> {
+    let mut kept = Vec::new();
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let limit = if keep_freed() && !crate::residency::limited_host_ram() {
+        SPARE_KEPT
+    } else {
+        SPARE_MOST
+    };
+    for (chunk, size) in chunks {
+        match spare.give(chunk, size, limit) {
+            None => {
+                ALIVE[3].fetch_add(1, Ordering::Relaxed);
+                ALIVE[4].fetch_add(size, Ordering::Relaxed);
+            }
+            Some(chunk) => kept.push((chunk, size)),
+        }
+    }
+    kept
+}
+
 /// Shared (`L0` `WRITE_BACK`, UAV-capable) upload chunks no list holds,
 /// reused by [`HostList::upload`] when [`card_steps`] fills buffers on the GPU.
 static SHARED_SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
@@ -2650,6 +2690,8 @@ struct CardWork {
     differs: (ID3D12Resource, usize, u64),
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
+    /// Last time this capacity was needed, not merely read from.
+    fetched_large_at: u64,
     /// The dwords of `differs` taken by plans whose results were not read
     /// yet.
     taken: u32,
@@ -4175,6 +4217,8 @@ struct RelayFetch {
     sent: u64,
     /// Buffer, mapping, bytes.
     buffer: Option<(ID3D12Resource, usize, u64)>,
+    /// Last time this capacity was needed, not merely read from.
+    buffer_large_at: u64,
     /// Pieces caught while a later flight was writing them.
     suspects: torn::Suspects,
     /// What earlier fetches brought of flights not landed yet.
@@ -5062,6 +5106,7 @@ impl Host {
                 pso,
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
+                fetched_large_at: 0,
                 taken: 0,
                 out: 0,
             })
@@ -5414,6 +5459,7 @@ impl Host {
                 event,
                 sent: 0,
                 buffer: None,
+                buffer_large_at: 0,
                 suspects: torn::Suspects::default(),
                 had: crate::land::Had::default(),
             })
@@ -5545,12 +5591,9 @@ impl Host {
         let Some(f) = fetch.as_mut() else {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
         };
-        if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
-            // The old one, too small, is let go first: its memory may be
-            // what the new one needs (the last fetch on it was waited for).
-            f.buffer = None;
-            f.buffer = self.fetch_buffer(total);
-        }
+        // The preceding fetch and its CPU readers finished on this relay
+        // thread before this call, so none refers to the old mapping now.
+        self.resize_fetch(&mut f.buffer, &mut f.buffer_large_at, total);
         let Some((buffer, data, _)) = f.buffer.clone() else {
             if !crate::fetchmem::on() {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
@@ -5785,6 +5828,7 @@ impl Host {
                     }
                     for detached in &mut flight.lists {
                         detached.release_tables();
+                        detached.release_scratch();
                     }
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
@@ -5886,11 +5930,10 @@ impl Host {
             crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
         }
         let mut written = vec![0usize; plan.ranges.len()];
+        // Serialized by CARD_WORK and the submission lock; the previous copy
+        // fence and CPU merge were waited for before returning.
+        self.resize_fetch(&mut work.fetched, &mut work.fetched_large_at, total);
         if !pieces.is_empty() {
-            if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
-                work.fetched = None;
-                work.fetched = self.fetch_buffer(total);
-            }
             let Some((fetched, data, _)) = &work.fetched else {
                 if !crate::fetchmem::on() {
                     fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
@@ -6289,6 +6332,7 @@ impl Host {
                         }
                         for detached in &mut flight.lists {
                             detached.release_tables();
+                            detached.release_scratch();
                         }
                         landed.push((flight.lists, flight.order));
                     }
@@ -8129,6 +8173,19 @@ impl HostList {
     pub(crate) fn scratch_kept(&self) -> u64 {
         let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         scratch.chunks.iter().map(|c| c.1).sum()
+    }
+
+    /// Its submission has landed: the card read the scratch chunks for the
+    /// last time, so the next lists may take them now instead of at this
+    /// list's reset after the bury lag. Only with shared chunks.
+    pub(crate) fn release_scratch(&self) {
+        if !scratch_pool() || !scratch_at_landing() {
+            return;
+        }
+        let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        (scratch.current, scratch.used) = (0, 0);
+        let chunks = std::mem::take(&mut scratch.chunks);
+        scratch.chunks = spare_what_fits(chunks);
     }
 
     /// The host address of the list's indirect-work budget, zeroed at each
@@ -11377,6 +11434,57 @@ impl Host {
     }
 
     /// A buffer to fetch `total` bytes into: the usual size (16 MiB steps)
+    /// Reuse ordinary fetch capacity; release a peak only after two seconds
+    /// below that size and under memory pressure. Called between completed
+    /// fetch and CPU merge, never while a GPU or CPU user holds the mapping.
+    fn resize_fetch(
+        &self,
+        buffer: &mut Option<(ID3D12Resource, usize, u64)>,
+        large_at: &mut u64,
+        needed: u64,
+    ) {
+        let now = now_ms();
+        let capacity = buffer.as_ref().map_or(0, |b| b.2);
+        let (wanted, grow, shrink) = Self::fetch_capacity(
+            now,
+            *large_at,
+            capacity,
+            needed,
+            idle_reclaim() && crate::residency::pressured(),
+        );
+        if wanted >= capacity {
+            *large_at = now;
+        }
+        if grow || shrink {
+            if wanted == 0 {
+                *buffer = None;
+            } else if grow {
+                *buffer = None;
+                *buffer = self.fetch_buffer(needed);
+            } else if let Some(replacement) = self.shared_buffer(wanted).map(|(b, p)| (b, p as usize, wanted)) {
+                *buffer = Some(replacement);
+            }
+            *large_at = now;
+        }
+    }
+
+    /// The fetch buffer's next capacity, whether it must grow, and whether a
+    /// peak may be released: rounded to 16 MiB, grown as soon as a fetch needs
+    /// more, shrunk only under pressure, two seconds below the last-needed
+    /// size and with reclaim enabled.
+    fn fetch_capacity(
+        now: u64,
+        large_at: u64,
+        capacity: u64,
+        needed: u64,
+        pressured_reclaim: bool,
+    ) -> (u64, bool, bool) {
+        let wanted = needed.next_multiple_of(16 << 20);
+        let grow = needed > capacity;
+        let shrink = pressured_reclaim && wanted < capacity && now.saturating_sub(large_at) >= 2_000;
+        (wanted, grow, shrink)
+    }
+
     /// while the PC has room, smaller ones when host memory pressure
     /// is on or the system turns it down, and one more try of the
     /// least after a moment (the card retires what it holds meanwhile).
@@ -12629,6 +12737,41 @@ mod swapchain_config {
         assert_eq!(super::parse_swap_buffers(Some("1")), 2);
         assert_eq!(super::parse_swap_buffers(Some("9")), 4);
         assert_eq!(super::parse_swap_buffers(Some("abc")), 2);
+    }
+}
+
+#[cfg(test)]
+mod idle_reclaim_tests {
+    use super::Host;
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn fetch_grows_immediately_and_rounds_to_16_mib() {
+        let (wanted, grow, shrink) = Host::fetch_capacity(10_000, 0, 0, 17 * MIB, false);
+        assert_eq!(wanted, 32 * MIB);
+        assert!(grow);
+        assert!(!shrink);
+    }
+
+    #[test]
+    fn a_peak_is_kept_until_pressure_and_two_seconds_below_it() {
+        let cap = 128 * MIB;
+        let (_, _, shrink) = Host::fetch_capacity(10_000, 10_000, cap, 4 * MIB, false);
+        assert!(!shrink, "no pressure: keep the peak");
+        let (_, _, shrink) = Host::fetch_capacity(11_999, 10_000, cap, 4 * MIB, true);
+        assert!(!shrink, "two seconds have not passed");
+        let (wanted, grow, shrink) = Host::fetch_capacity(12_000, 10_000, cap, 4 * MIB, true);
+        assert_eq!(wanted, 16 * MIB);
+        assert!(!grow);
+        assert!(shrink);
+    }
+
+    #[test]
+    fn a_new_peak_resets_the_shrink_clock() {
+        let cap = 128 * MIB;
+        let (_, _, shrink) = Host::fetch_capacity(12_000, 11_999, cap, 4 * MIB, true);
+        assert!(!shrink);
     }
 }
 
