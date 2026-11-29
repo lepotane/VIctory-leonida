@@ -55,8 +55,9 @@ cargo run -p victory -- translate --validate
 | 12 | `353/0` | `474/0` | `183/0` | 291, 0 | 71 |
 | 13A | `353/0` | `488/0` | `183/0` | 292, 0 | 70 |
 | 13B | `353/0` | `492/0` | `183/0` | 292, 0 | 63 locations / 71 raw lines |
+| 13B.2 | `353/0` | `498/0` (6 new) | `183/0` | 301, 0 | 63 source warnings (0 new) |
 
-In Wave 13B, two timing-sensitive tests in `watch.rs` stalled once each under parallel load; run individually and in the third full run the result was `492/0`. The file was not touched in that round, so this was not counted as a regression.
+In Wave 13B, two timing-sensitive tests in `watch.rs` stalled once each under parallel load; run individually and in the third full run the result was `492/0`. The file was not touched in that round, so this was not counted as a regression. Wave 13B.2 added 6 gpu tests (2 alias-RT, 4 readback-pool); the same `watch.rs` timing tests flaked twice under parallel load, and the final gate was `498/0`. The clippy set stayed identical to the 13B baseline: **63 source warning locations, 0 new warnings** from the new files.
 
 ### Translate counters (preserved in every round)
 
@@ -70,7 +71,7 @@ In Wave 13B, two timing-sensitive tests in `watch.rs` stalled once each under pa
 | `translate --linked` | **71/71 pairs within 32768 bytes and valid**, `0 unmatched inputs` |
 | DXR state | `DXR-STATE 86 trace / 52 lifted / 8 pre-shrink / 34 software` |
 
-`8694/8765` is not a defect but a measurement definition: those 71 programs validate only when linked. W32/W64/DXR counters showed no regression in 13A or 13B.
+`8694/8765` is not a defect but a measurement definition: those 71 programs validate only when linked. W32/W64/W32+DXR counters showed no regression in 13A, 13B or 13B.2 (in 13B.2 W64 CS was `2763/2763` in this session).
 
 ## 3. Live measurements (wave by wave)
 
@@ -138,6 +139,22 @@ Wave 13B live A/B (185 s):
 
 Run 1 has a neutral median, a clear p99 improvement (`1316 → 276 ms`) and a worse 1% low (`0.8 → 3.6`): mixed result, kept opt-in. Run 4 was measured in a different task window ("Follow the plane"), so `20.5 FPS` is not comparable to the other rows. Error counters were `0/0/0/0/0` in all four runs.
 
+### Wave 13B.2 - transient RT aliasing and readback pool (opt-in)
+
+Two more opt-in packages: `VICTORY_ALIAS_RT` (physical-page transient render-target aliasing with lazy depth-UAV twins, `Based-on: trustno1-VIctory-NVIDIA@6ba7fa8`) and `VICTORY_READBACK_POOL` (D3D12 texture readback buffer pool, `Based-on: DoubleGhosty-cool_fox@67028e2`). Both are off by default; the off path keeps committed resources, eager twins and exact-size readback.
+
+All ten static gates finished with `EXITCODE=0`: clippy with **63 source warning locations and 0 new warnings**; shader `353/0`, gpu `498/0` (6 new tests: 2 alias-RT, 4 readback-pool), hle `183/0`; W32, W64 and W32+DXR translate with zero counter regression; `translate --linked` **71/71**; release build with `diagnostics` off, `victory_rtx.exe` SHA-256 verified as `6E62EF...5909`; `cargo xtask policy` **301 files ok, 0 violations**.
+
+Live A/B used the same `VICTORY_KEYS`, the same scene window and the same final binary for about 187 s (135-141 s gameplay). Frames were captured from the game window with `PrintWindow(PW_RENDERFULLCONTENT)`; error counters were zero and the captures were visually clean.
+
+| Run | Switches | Median FPS | 1% low | Median ms | p99 ms | VRAM counter | RAM WS / commit |
+|---|---|---:|---:|---:|---:|---:|---|
+| A baseline | both off | `19.4` | `0.8` | `51.5` | `1318.6` | `87,059 MB` | `30.65 / 37.43 GB` |
+| B `VICTORY_ALIAS_RT=1` | alias only | `19.6` | `0.3` | `51.0` | `279.0` | `86,684 MB` | `30.86 / 40.22 GB` |
+| C alias + `VICTORY_READBACK_POOL=1` + `BURY_ASIDE` + `LAND_ASIDE` | all four on | `19.4` | `2.6` | `51.6` | `381.2` | `80,570 MB` | `31.25 / 39.24 GB` |
+
+The first B run showed `17.8 FPS`; repeating the same binary and scene gave `19.6 FPS`, so that single low reading is noise rather than a systematic aliasing regression. C held the median at the baseline while p99 improved from `1318.6` to `381.2 ms`. Hardware evidence: `alias_rt: ... aliased_rts=300 ... saved_mb=388` (300 real aliased RTs, 388 MB virtual saving on Tier-2/tiled-tier-4), and `created=72 reused=5707` readbacks with allocation time dropping from roughly `2.43 s` to `19.5 ms`. The VRAM column is a cumulative upload counter, not instantaneous usage. Both packages are **GO, opt-in**: no systematic median regression and no visual artifacts, but no default change without evidence on other hardware classes.
+
 ## 4. Measurements not performed
 
 The following were not proven, so they did not change any default:
@@ -145,7 +162,7 @@ The following were not proven, so they did not change any default:
 - The full DXR switch matrix (10 switches) was not run; isolated clean runs did not overturn the NO-GO decision.
 - No broad A/B on 8 GB VRAM or AMD hardware was performed.
 - Simultaneous VRAM peak reading and in-engine `VICTORY_CAPTURE` are unavailable in a clean release build; screenshots were taken at OS level.
-- No source match/evidence was found for Wave 13B.2/13B.3 and the rest of 13B.4; no speculative code was left behind.
+- No source match/evidence was found for Wave 13B.3 and the rest of 13B.4; no speculative code was left behind. Wave 13B.2 is the exception: both packages were adapted line by line from named upstream commits and are documented above.
 
 This document is not a standalone executable test report; raw log paths are listed in the corresponding wave reports.
 

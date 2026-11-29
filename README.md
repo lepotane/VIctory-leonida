@@ -15,7 +15,7 @@
 >
 > | 🧱 Crates | 🧪 Unit tests | ✅ Live gates | 📐 Translate (W32) | 🔗 Linked shaders | 🛡️ Asset policy |
 > |:---:|:---:|:---:|:---:|:---:|:---:|
-> | **9 + CLI + xtask** | `353/0` · `492/0` · `183/0` | **10/10** | `26177/26177` | **71/71** | `policy=0` · 300 files |
+> | **9 + CLI + xtask** | `353/0` · `498/0` · `183/0` | **10/10** | `26177/26177` | **71/71** | `policy=0` · 301 files |
 >
 > **312 s uninterrupted gameplay · 15.3 FPS median · 65.5 ms median frame · 745.8 ms p99 · 0 device-removal errors.**
 
@@ -97,7 +97,7 @@ cargo build --release --locked -p victory
 cargo xtask install-hooks        # pre-commit: cargo xtask policy --staged
 ```
 
-> ⏳ The first build takes a while, mostly CPU and shader work. `cargo xtask policy` checks repository files against an allowlist: **293 files, 0 violations** at the recorded gate (300 files after the translation docs).
+> ⏳ The first build takes a while, mostly CPU and shader work. `cargo xtask policy` checks repository files against an allowlist: **301 files, 0 violations** at the recorded gate.
 
 ### 🚀 Configuration and launch
 
@@ -144,8 +144,8 @@ cargo xtask policy
 | `translate --validate` (W64) | CS `2761/2763` (two known TGSM limits), MS `8694/8765` |
 | `translate --linked` | **71/71** oversized mesh programs valid within 32768 bytes when linked to their pixel shader |
 | DXR state | `DXR-STATE 86 trace / 52 lifted / 8 pre-shrink / 34 software`; not enabled by default |
-| Unit tests (last round) | shader `353/0`, gpu `492/0`, hle `183/0` |
-| Asset policy | `293 files ok`, `policy=0` (300 files after the translation docs) |
+| Unit tests (last round) | shader `353/0`, gpu `498/0` (6 new), hle `183/0` |
+| Asset policy | `301 files ok`, `policy=0` |
 | Live gates | 10/10 with `EXITCODE=0` |
 
 > 📐 **Measurement definition:** the standalone `translate --validate` counter stays at `8694/8765` by design; those 71 programs validate only when linked with a pixel shader. Inventing arbitrary pairings would be speculative. See [docs/VALIDATION.md](docs/VALIDATION.md).
@@ -156,7 +156,7 @@ cargo xtask policy
 
 A new optimization becomes a default only when alternating A/B runs on the same hardware and the same scene window show a consistent improvement in median and p99, with no regression elsewhere. Anything without median evidence, with only a p99 gain, or unverified on another hardware class stays behind a `VICTORY_*` switch. When the hardware class cannot be identified, the conservative path is chosen; 8 GB VRAM and AMD paths were not measured in this session, so defaults were not changed.
 
-🟢 `VICTORY_TEXTURE_MAX_SIZE` · 🟢 `VICTORY_BVH_INPUT_SKIP` · 🟢 `VICTORY_ASK_RESERVATION` · 🟢 `VICTORY_BURY_ASIDE` · 🟢 `VICTORY_LAND_ASIDE` · 🟢 `VICTORY_PORT_GUARD` · 🟢 `VICTORY_PORT_JOURNAL` · 🟢 `VICTORY_TEXTURE_ROOM_EXACT` · 🟢 `VICTORY_ARENA_LINE` · 🟢 `VICTORY_ARENA_BUDGET` · 🟢 `VICTORY_PRESSURE_CARD_PERCENT` · 🟢 `VICTORY_READBACK_POOL` · 🔴 `VICTORY_DXR` (off by default)
+🟢 `VICTORY_TEXTURE_MAX_SIZE` · 🟢 `VICTORY_BVH_INPUT_SKIP` · 🟢 `VICTORY_ASK_RESERVATION` · 🟢 `VICTORY_BURY_ASIDE` · 🟢 `VICTORY_LAND_ASIDE` · 🟢 `VICTORY_PORT_GUARD` · 🟢 `VICTORY_PORT_JOURNAL` · 🟢 `VICTORY_TEXTURE_ROOM_EXACT` · 🟢 `VICTORY_ARENA_LINE` · 🟢 `VICTORY_ARENA_BUDGET` · 🟢 `VICTORY_PRESSURE_CARD_PERCENT` · 🟢 `VICTORY_ALIAS_RT` · 🟢 `VICTORY_READBACK_POOL` · 🔴 `VICTORY_DXR` (off by default)
 
 📄 Full list, defaults and rationale: [docs/SWITCHES.md](docs/SWITCHES.md).
 
@@ -184,6 +184,7 @@ A new optimization becomes a default only when alternating A/B runs on the same 
 | Wave 13A repeat baseline (A2) | `180 s` | `18.2` | `55.2` | `392.2` | Library p99 `130.7 ms`; median cost exists |
 | Wave 13B corrected baseline | `186.3 s` / `128 s` | `13.0` | `77.8` | `1316.0` | With `BURY_ASIDE`+`LAND_ASIDE`: p99 `276.3 ms` |
 | Wave 13B simulated 8 GB | `121.3 s` / `72 s` | `20.5` | `48.9` | `200.5` | **Different task window**, not comparable |
+| **Wave 13B-2** (`ALIAS_RT` / `READBACK_POOL`, opt-in) | `~187 s` / `135-141 s` | `19.4 → 19.6 / 19.4` | `51.5 → 51.0 / 51.6` | `1318.6 → 279.0 / 381.2` | A → B (alias) / C (alias+pool+aside); 300 aliased RT / 388 MB saved, 5707 readback reuses; 0 errors |
 
 > 💾 **VRAM note:** `78,786 MB` and `107,776 MB` in the logs are cumulative upload counters, not instantaneous VRAM usage. Budget `15339 MB`, instantaneous peak `15280 MB` on the 16 GB card. Caveats: [docs/VALIDATION.md](docs/VALIDATION.md).
 
@@ -196,7 +197,7 @@ A new optimization becomes a default only when alternating A/B runs on the same 
 - 🟠 Wave64 `CS 2761/2763` (two TGSM limits) and standalone MS `8694/8765` are known counters; 71 programs are valid only when linked.
 - 🟠 p99 can stay high during loading (`745.8 ms` soak, `1316 ms` 13B baseline).
 - 🟡 8 GB VRAM and AMD paths were not validated; related switches stay off.
-- 🟡 Static gates are clean, but the `clippy` baseline is `71` warnings (no new ones).
+- 🟡 Static gates are clean, but the `clippy` baseline is `63` source warnings (no new ones).
 
 📄 Details: [docs/KNOWN-LIMITS.md](docs/KNOWN-LIMITS.md).
 

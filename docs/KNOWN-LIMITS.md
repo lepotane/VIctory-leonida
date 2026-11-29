@@ -29,23 +29,23 @@ This document lists measured or recorded shortcomings without exaggeration. "NO-
 
 ## 4. Performance and memory
 
-- **Loading spikes:** p99 frame time is sensitive to loading moments. Wave 12 soak recorded `745.8 ms`, Wave 13B baseline `1316.0 ms`, Wave 6 `6658.6 ms`. Median FPS is unaffected, but fluidity suffers.
+- **Loading spikes:** p99 frame time is sensitive to loading moments. Wave 12 soak recorded `745.8 ms`, Wave 13B baseline `1316.0 ms`, Wave 13B.2 baseline A `1318.6 ms`, Wave 6 `6658.6 ms`. Median FPS is unaffected, but fluidity suffers. In the same 13B.2 scene window p99 fell to `279.0 ms` with `VICTORY_ALIAS_RT` and `381.2 ms` with alias plus `VICTORY_READBACK_POOL` + `BURY_ASIDE` + `LAND_ASIDE`; all four switches are opt-in.
 - **Scene-window differences:** Wave 13A's `18.2 FPS` did not repeat in Wave 13B (`13.0 FPS` corrected baseline). This is attributed to scene/cache/thermal windows; no improvement is claimed.
-- **VRAM measurement:** large MB values are cumulative upload counters, not instantaneous usage. The reliable instantaneous peak is `15280 MB` against a `15339 MB` budget on the 16 GB card. The VRAM saving from the texture cap was not directly proven.
+- **VRAM measurement:** large MB values are cumulative upload counters, not instantaneous usage. The reliable instantaneous peak is `15280 MB` against a `15339 MB` budget on the 16 GB card. The VRAM saving from the texture cap was not directly proven. Wave 13B.2's `87059 → 80570 MB` counter drop is likewise not instantaneous VRAM; the alias path's `388 MB` is a virtual-address saving measured by its own statistics, not a peak-usage claim.
 - **RAM:** 64 GB system RAM is recommended. Wave 12 recorded a `32.64 GB` working-set peak and `41.46 GB` commit; no leak sign.
 - **CPU bound:** submission preparation and copies dominate most sessions; `victory-submit` stays pinned to a physical core, and no new helper threads were added by default.
 
 ## 5. Hardware coverage
 
-- 8 GB VRAM and AMD were not broadly A/B validated in this session. `VICTORY_TEXTURE_MAX_SIZE`, `VICTORY_PORT_CONSTANTS`, `VICTORY_LIBRARY_*` and other memory switches therefore stay off or at their existing values.
+- 8 GB VRAM and AMD were not broadly A/B validated in this session. `VICTORY_TEXTURE_MAX_SIZE`, `VICTORY_PORT_CONSTANTS`, `VICTORY_LIBRARY_*` and other memory switches therefore stay off or at their existing values. The 13B.2 alias-RT and readback-pool packages are **GO but opt-in** for the same reason: clean gates and a clean A/B on the 16 GB card are not evidence for another class.
 - The Wave64 `CS 2761/2763` gap concerns a 32-lane decal collector; related ports were reverted twice.
 - Upscaler/frame-generation paths for other GPUs (e.g. RTX 20/30 series, RDNA) were inactive in this SDR environment and could not be measured. This is recorded as lack of evidence, not as a licensing or interest reason.
 
 ## 6. Stability and tooling
 
 - The first launch can occasionally exit before D3D12 initialization; relaunching normally succeeds.
-- `clippy --workspace --all-targets` exits 0 but reports **71 baseline warnings** (dead-code, `dropping_copy_types`, `manual_is_multiple_of`). No new warnings were added; a separate cleanup round is needed.
-- Two timing-sensitive `watch.rs` tests can stall under parallel load; Wave 13B obtained `492/0` on the third full run and did not touch that file.
+- `clippy --workspace --all-targets` exits 0 but reports **63 source warning locations** (dead-code, `dropping_copy_types`, `manual_is_multiple_of`). No new warnings were added in 13B.2; a separate cleanup round is needed.
+- Two timing-sensitive `watch.rs` tests can stall under parallel load; Wave 13B obtained `492/0` on the third full run and Wave 13B.2 obtained `498/0` after a repeat, neither round touching that file.
 - PowerShell 5.1 case-insensitive `-match` could not catch the `I` in `VICTORY_*`, so the first four Wave 13A runs did not apply the switches; the harness was fixed to `-cmatch` and the runs repeated. A similar trap remains in `w6-live-test.ps1`.
 - `Select-String -InputObject` does not count lines in an array, so older harnesses could report a misleading `ERROR=0`; the new harness counts line by line.
 

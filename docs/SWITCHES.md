@@ -48,12 +48,13 @@ Detection alone never changes a default. For example, the low-VRAM suggestion `c
 | `VICTORY_ARENA_LINE` | off | New port, no median evidence → opt-in |
 | `VICTORY_ARENA_BUDGET` | off | New port, no median evidence → opt-in |
 | `VICTORY_PRESSURE_CARD_PERCENT` | off | 13B.2 run p99 `266 ms`, median `12.9 FPS` → opt-in |
-| `VICTORY_READBACK_POOL` | off | One of the last two GPU commits; no live A/B evidence yet → opt-in |
+| `VICTORY_ALIAS_RT` | off | 13B.2: 300 aliased RT / 388 MB virtual saving, no visual artifacts; repeat B median `19.6` vs A `19.4 FPS` (first `17.8` run was noise) → **GO, opt-in** |
+| `VICTORY_READBACK_POOL` | off | 13B.2: `5707` reuses / `72` allocations, allocation time about `2.43 s → 19.5 ms`; C kept median `19.4 FPS`, p99 `1318.6 → 381.2 ms` → **GO, opt-in** |
 | `VICTORY_SUBMIT_CORE` | on (pinning) | Physical-core pinning confirmed in every clean run |
 | `VICTORY_HOST_WAVE` | profile setting | W32/W64 validate gates run every round; 2 known TGSM limits |
 | `VICTORY_AMBIENT_FLOOR` | `0.42` (profile) | Partial dark-scene mitigation; issue remains → [KNOWN-LIMITS.md](KNOWN-LIMITS.md) |
 
-`VICTORY_TEXTURE_ROOM_EXACT`, `VICTORY_ARENA_LINE`, `VICTORY_ARENA_BUDGET`, `VICTORY_PRESSURE_CARD_PERCENT`, `VICTORY_BURY_ASIDE` and `VICTORY_LAND_ASIDE` share the same rationale: unit tests and gates are clean, but without median evidence the default does not change.
+`VICTORY_TEXTURE_ROOM_EXACT`, `VICTORY_ARENA_LINE`, `VICTORY_ARENA_BUDGET`, `VICTORY_PRESSURE_CARD_PERCENT`, `VICTORY_BURY_ASIDE` and `VICTORY_LAND_ASIDE` share the same rationale: unit tests and gates are clean, but without median evidence the default does not change. `VICTORY_ALIAS_RT` and `VICTORY_READBACK_POOL` passed their 13B.2 gates and live A/B with no systematic median regression or visual artifacts, so both are **GO but opt-in**: an improvement on one hardware class is not proof for 8 GB VRAM or AMD, which were not measured.
 
 ## The cost of changing a default
 
