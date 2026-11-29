@@ -2666,10 +2666,111 @@ fn guest_bytes(va: u64, len: u64) -> Result<Vec<u8>, String> {
     Ok(unsafe { std::slice::from_raw_parts((va as usize) as *const u8, len as usize) }.to_vec())
 }
 
+/// Bits the PC D3D12 build API accepts. Higher bits belong to the console
+/// protocol and must never reach a host command list.
+const BLAS_BUILD_FLAG_VALID_MASK: u32 = 0x1F;
+
 fn sanitize_blas_flags(raw: u32) -> u32 {
-    const PERFORM_UPDATE: u32 =
-        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
-    raw & !PERFORM_UPDATE
+    let allow_update =
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+    let allow_compaction =
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+    let flags = raw & BLAS_BUILD_FLAG_VALID_MASK;
+    // A structure that can be updated in place must not also request
+    // compaction: PC drivers reject that combination.
+    if flags & (allow_update | allow_compaction) == (allow_update | allow_compaction) {
+        flags & !allow_compaction
+    } else {
+        flags
+    }
+}
+
+fn sanitize_geometry_flags(raw: u32) -> u32 {
+    let opaque = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0 as u32;
+    let no_duplicate =
+        D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION.0 as u32;
+    raw & (opaque | no_duplicate)
+}
+
+/// `VICTORY_RT_TRACE=1` logs the first few bottom-level builds with their
+/// descriptions and resolved addresses. Off by default; the gate is cached.
+fn rt_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled_by(std::env::var_os("VICTORY_RT_TRACE").as_deref()))
+}
+
+const RT_TRACE_BLAS_LIMIT: u64 = 8;
+static RT_TRACE_BLAS_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+struct BlasTraceGeometry {
+    kind: &'static str,
+    flags: u32,
+    vertex_format: u32,
+    index_format: u32,
+    vertex_count: u32,
+    index_count: u32,
+    stride: u64,
+    vertex_gpu: u64,
+    index_gpu: u64,
+    transform_gpu: u64,
+    aabb_count: u64,
+    aabb_gpu: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace_blas(
+    dest: u64,
+    raw_flags: u32,
+    sanitized_flags: u32,
+    geometry_count: usize,
+    geometry: Option<&BlasTraceGeometry>,
+    dest_va: u64,
+    scratch_va: u64,
+    result_bytes: u64,
+    scratch_bytes: u64,
+) {
+    if !rt_trace() || RT_TRACE_BLAS_COUNT.fetch_add(1, Relaxed) >= RT_TRACE_BLAS_LIMIT {
+        return;
+    }
+    let g = geometry.unwrap_or(&BlasTraceGeometry {
+        kind: "none",
+        flags: 0,
+        vertex_format: 0,
+        index_format: 0,
+        vertex_count: 0,
+        index_count: 0,
+        stride: 0,
+        vertex_gpu: 0,
+        index_gpu: 0,
+        transform_gpu: 0,
+        aabb_count: 0,
+        aabb_gpu: 0,
+    });
+    tracing::info!(
+        target: "victory_gpu::dxr",
+        dest = format_args!("{dest:#x}"),
+        raw_flags,
+        sanitized_flags,
+        geometry_count,
+        geom_kind = g.kind,
+        geom_flags = g.flags,
+        vertex_format = g.vertex_format,
+        index_format = g.index_format,
+        vertex_count = g.vertex_count,
+        index_count = g.index_count,
+        stride = g.stride,
+        vertex_gpu = format_args!("{:#x}", g.vertex_gpu),
+        index_gpu = format_args!("{:#x}", g.index_gpu),
+        transform_gpu = format_args!("{:#x}", g.transform_gpu),
+        aabb_count = g.aabb_count,
+        aabb_gpu = format_args!("{:#x}", g.aabb_gpu),
+        dest_va = format_args!("{dest_va:#x}"),
+        scratch_va = format_args!("{scratch_va:#x}"),
+        result_bytes,
+        scratch_bytes,
+        "dxr: bottom-level build"
+    );
 }
 
 fn sanitize_tlas_flags(raw: u32) -> u32 {
@@ -3180,6 +3281,9 @@ fn replay_blas(
         return Err("dxr: empty bottom-level destination or geometry list".to_owned());
     }
     let (topo_hash, source_hash) = geometry_hashes(&geoms);
+    let sanitized = sanitize_blas_flags(flags);
+    let traced = rt_trace();
+    let mut first_geom = None;
     let mut descriptions = Vec::with_capacity(geoms.len());
     let mut has_active = false;
     for geom in geoms {
@@ -3287,9 +3391,25 @@ fn replay_blas(
                 } else {
                     DXGI_FORMAT_R32G32B32_FLOAT
                 };
+                if traced && first_geom.is_none() {
+                    first_geom = Some(BlasTraceGeometry {
+                        kind: "triangles",
+                        flags: geom.flags,
+                        vertex_format,
+                        index_format,
+                        vertex_count: vc,
+                        index_count: ic,
+                        stride,
+                        vertex_gpu: vb_gpu,
+                        index_gpu: ib_gpu,
+                        transform_gpu: xf_gpu,
+                        aabb_count: 0,
+                        aabb_gpu: 0,
+                    });
+                }
                 D3D12_RAYTRACING_GEOMETRY_DESC {
                     Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-                    Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(geom.flags as i32),
+                    Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(sanitize_geometry_flags(geom.flags) as i32),
                     Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
                         Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
                             Transform3x4: xf_gpu,
@@ -3335,9 +3455,25 @@ fn replay_blas(
                 if cnt > 0 {
                     has_active = true;
                 }
+                if traced && first_geom.is_none() {
+                    first_geom = Some(BlasTraceGeometry {
+                        kind: "aabbs",
+                        flags: geom.flags,
+                        vertex_format: 0,
+                        index_format: 0,
+                        vertex_count: 0,
+                        index_count: 0,
+                        stride,
+                        vertex_gpu: 0,
+                        index_gpu: 0,
+                        transform_gpu: 0,
+                        aabb_count: cnt,
+                        aabb_gpu: ab_gpu,
+                    });
+                }
                 D3D12_RAYTRACING_GEOMETRY_DESC {
                     Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
-                    Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(geom.flags as i32),
+                    Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(sanitize_geometry_flags(geom.flags) as i32),
                     Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
                         AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
                             AABBCount: cnt,
@@ -3356,9 +3492,7 @@ fn replay_blas(
         return Err("dxr: a bottom-level build has no active geometries".to_owned());
     }
     let mut inputs = state.core.as_ref().unwrap().blas_inputs(&descriptions);
-    inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
-        sanitize_blas_flags(flags) as i32,
-    );
+    inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(sanitized as i32);
     let refit = refit_enabled().then(|| state.registry.get(key).cloned()).flatten().filter(|old| {
         old.kind == AsKind::Blas
             && old.topo_hash == topo_hash
@@ -3370,13 +3504,26 @@ fn replay_blas(
         let perform = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
         let mut update = inputs;
         update.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
-            (sanitize_blas_flags(flags) | allow | perform) as i32,
+            (sanitized | allow | perform) as i32,
         );
         let (scratch_va, scratch_bytes, scratch_resource) = state
             .core
             .as_ref()
             .unwrap()
             .build_update_into(list, &update, old.va, old.va)?;
+        if traced {
+            trace_blas(
+                dest,
+                flags,
+                sanitized,
+                descriptions.len(),
+                first_geom.as_ref(),
+                old.va,
+                scratch_va,
+                old.bytes,
+                scratch_bytes,
+            );
+        }
         let _ = state.pool.defer(scratch_va, scratch_bytes, "update scratch", 1);
         sub.resources.push(scratch_resource);
         if let Some(slot) = state.registry.get_mut(key) {
@@ -3399,6 +3546,19 @@ fn replay_blas(
             let built = state.core.as_ref().unwrap().build(list, &inputs)?;
             let (va, bytes, resource, scratch_va, scratch_bytes, scratch_resource) =
                 built.into_parts();
+            if traced {
+                trace_blas(
+                    dest,
+                    flags,
+                    sanitized,
+                    descriptions.len(),
+                    first_geom.as_ref(),
+                    va,
+                    scratch_va,
+                    bytes,
+                    scratch_bytes,
+                );
+            }
             let _ = state.pool.defer(scratch_va, scratch_bytes, "scratch", 1);
             sub.resources.push(scratch_resource);
             register_built(state, va, bytes, resource, None, key, AsKind::Blas, None, None, sub);
@@ -3412,6 +3572,19 @@ fn replay_blas(
         .as_ref()
         .unwrap()
         .build_into(list, &inputs, dest_va)?;
+    if traced {
+        trace_blas(
+            dest,
+            flags,
+            sanitized,
+            descriptions.len(),
+            first_geom.as_ref(),
+            dest_va,
+            scratch_va,
+            need,
+            scratch_bytes,
+        );
+    }
     let _ = state.pool.defer(scratch_va, scratch_bytes, "scratch", 1);
     sub.resources.push(scratch_resource);
     register_built(
@@ -3782,6 +3955,10 @@ pub(crate) fn record_submission(
         state.free_submissions.push(sub);
         return false;
     };
+    if let Ok(object) = list.cast::<ID3D12Object>() {
+        // SAFETY: a plain call on a live command list.
+        let _ = unsafe { object.SetName(&windows::core::HSTRING::from("victory dxr")) };
+    }
     let list7 = dxr_list7(&device, &list4);
     let _ = state.pool.submit(fence);
     let compactions = std::mem::take(&mut state.pending_compactions);
@@ -4569,5 +4746,41 @@ mod tests {
         let tlas = sanitize_tlas_flags(allow_update | perform_update | fast_build);
         assert_eq!(tlas & (allow_update | perform_update | fast_build), 0);
         assert_ne!(tlas & fast_trace, 0);
+    }
+
+    #[test]
+    fn sanitize_blas_flags_drops_console_and_invalid_bits() {
+        let allow_update =
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+        let allow_compaction =
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+        let fast_build =
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let fast_trace =
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        let minimize =
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY.0 as u32;
+
+        let all = sanitize_blas_flags(u32::MAX);
+        assert_eq!(all, allow_update | fast_build | fast_trace | minimize);
+        assert_eq!(all & BLAS_BUILD_FLAG_VALID_MASK, all);
+        assert_eq!(sanitize_blas_flags(allow_update | 0x8000_0000), allow_update);
+        assert_eq!(
+            sanitize_blas_flags(allow_compaction | 0x7F00_0000),
+            allow_compaction
+        );
+        assert_eq!(sanitize_blas_flags(fast_trace | 0xFFFF_FF00), fast_trace);
+    }
+
+    #[test]
+    fn sanitize_geometry_flags_keeps_only_pc_bits() {
+        let opaque = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0 as u32;
+        let no_duplicate =
+            D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION.0 as u32;
+        assert_eq!(sanitize_geometry_flags(0xFFFF_FFFF), 0x3);
+        assert_eq!(sanitize_geometry_flags(opaque), 1);
+        assert_eq!(sanitize_geometry_flags(no_duplicate), 2);
+        assert_eq!(sanitize_geometry_flags(opaque | 0x8000_0000), opaque);
+        assert_eq!(sanitize_geometry_flags(0), 0);
     }
 }
