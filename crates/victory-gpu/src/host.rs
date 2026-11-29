@@ -7898,7 +7898,7 @@ impl HostList {
                 dst: p.dst,
                 src: p.src,
                 len: p.len,
-                from_upload: p.from_upload(),
+                from_upload: p.copies_from_upload(),
             },
             &Step::Copy(d, _, n) => crate::port_rt::Seen::Writes(d, d + n),
             &Step::GpuWrite(_, a, n) => crate::port_rt::Seen::Writes(a, a + n),

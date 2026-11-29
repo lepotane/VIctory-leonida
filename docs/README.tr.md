@@ -157,7 +157,7 @@ cargo xtask policy
 
 Yeni bir optimizasyon, aynı donanım ve aynı sahne penceresinde alternatif A/B koşularıyla medyan ve p99'da tutarlı iyileşme gösterdiğinde varsayılana alınır. Medyan kanıtı olmayan, yalnızca p99'u iyileştiren veya farklı donanım sınıfında doğrulanmamış değişiklik `VICTORY_*` anahtarında kalır. Donanım sınıfı belirlenemediğinde muhafazakâr yol seçilir; 8 GB VRAM ve AMD yolları bu oturumda ölçülmediği için varsayılanlar değişmedi.
 
-🟢 `VICTORY_TEXTURE_MAX_SIZE` · 🟢 `VICTORY_BVH_INPUT_SKIP` · 🟢 `VICTORY_ASK_RESERVATION` · 🟢 `VICTORY_BURY_ASIDE` · 🟢 `VICTORY_LAND_ASIDE` · 🟢 `VICTORY_PORT_GUARD` · 🟢 `VICTORY_PORT_JOURNAL` · 🟢 `VICTORY_TEXTURE_ROOM_EXACT` · 🟢 `VICTORY_ARENA_LINE` · 🟢 `VICTORY_ARENA_BUDGET` · 🟢 `VICTORY_PRESSURE_CARD_PERCENT` · 🟢 `VICTORY_ALIAS_RT` · 🟢 `VICTORY_READBACK_POOL` · 🟢 `VICTORY_BAR_SMART_MB` · 🟢 `VICTORY_PORT_CBV` · 🔴 `VICTORY_DXR` (varsayılan kapalı)
+🟢 `VICTORY_TEXTURE_MAX_SIZE` · 🟢 `VICTORY_BVH_INPUT_SKIP` · 🟢 `VICTORY_ASK_RESERVATION` · 🟢 `VICTORY_BURY_ASIDE` · 🟢 `VICTORY_LAND_ASIDE` · 🟢 `VICTORY_PORT_GUARD` · 🟢 `VICTORY_PORT_JOURNAL` · 🟢 `VICTORY_TEXTURE_ROOM_EXACT` · 🟢 `VICTORY_ARENA_LINE` · 🟢 `VICTORY_ARENA_BUDGET` · 🟢 `VICTORY_PRESSURE_CARD_PERCENT` · 🟢 `VICTORY_ALIAS_RT` · 🟢 `VICTORY_READBACK_POOL` · 🟢 `VICTORY_BAR_SMART_MB` · 🟢 `VICTORY_PORT_CBV` · 🟢 `VICTORY_PORT_RT` · 🔴 `VICTORY_DXR` (varsayılan kapalı)
 
 📄 Tam liste, varsayılanlar ve gerekçeler: [SWITCHES.md](SWITCHES.md).
 

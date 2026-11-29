@@ -157,7 +157,7 @@ cargo xtask policy
 
 Новое устройство становится значением по умолчанию только тогда, когда чередующиеся A/B-прогоны на том же оборудовании и в том же сценарном окне дают согласованное улучшение медианы и p99 без ухудшения других метрик. Всё, что не имеет доказательств по медиане, улучшает только p99 или не проверено на другом классе оборудования, остаётся за `VICTORY_*`-переключателем. Если класс оборудования не определён, выбирается консервативный путь; пути 8 ГБ VRAM и AMD в этом сеансе не измерялись, поэтому значения по умолчанию не менялись.
 
-🟢 `VICTORY_TEXTURE_MAX_SIZE` · 🟢 `VICTORY_BVH_INPUT_SKIP` · 🟢 `VICTORY_ASK_RESERVATION` · 🟢 `VICTORY_BURY_ASIDE` · 🟢 `VICTORY_LAND_ASIDE` · 🟢 `VICTORY_PORT_GUARD` · 🟢 `VICTORY_PORT_JOURNAL` · 🟢 `VICTORY_TEXTURE_ROOM_EXACT` · 🟢 `VICTORY_ARENA_LINE` · 🟢 `VICTORY_ARENA_BUDGET` · 🟢 `VICTORY_PRESSURE_CARD_PERCENT` · 🟢 `VICTORY_ALIAS_RT` · 🟢 `VICTORY_READBACK_POOL` · 🟢 `VICTORY_BAR_SMART_MB` · 🟢 `VICTORY_PORT_CBV` · 🔴 `VICTORY_DXR` (по умолчанию выключено)
+🟢 `VICTORY_TEXTURE_MAX_SIZE` · 🟢 `VICTORY_BVH_INPUT_SKIP` · 🟢 `VICTORY_ASK_RESERVATION` · 🟢 `VICTORY_BURY_ASIDE` · 🟢 `VICTORY_LAND_ASIDE` · 🟢 `VICTORY_PORT_GUARD` · 🟢 `VICTORY_PORT_JOURNAL` · 🟢 `VICTORY_TEXTURE_ROOM_EXACT` · 🟢 `VICTORY_ARENA_LINE` · 🟢 `VICTORY_ARENA_BUDGET` · 🟢 `VICTORY_PRESSURE_CARD_PERCENT` · 🟢 `VICTORY_ALIAS_RT` · 🟢 `VICTORY_READBACK_POOL` · 🟢 `VICTORY_BAR_SMART_MB` · 🟢 `VICTORY_PORT_CBV` · 🟢 `VICTORY_PORT_RT` · 🔴 `VICTORY_DXR` (по умолчанию выключено)
 
 📄 Полный список, значения и обоснования: [SWITCHES.md](SWITCHES.md).
 

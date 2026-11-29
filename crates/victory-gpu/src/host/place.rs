@@ -65,7 +65,7 @@ impl Placed {
     /// Whether the card copies the bytes the CPU takes from the source at
     /// submission (the list's upload memory), rather than a host copy that
     /// shaders write.
-    pub(super) fn from_upload(&self) -> bool {
+    pub(super) fn copies_from_upload(&self) -> bool {
         self.from.is_some()
     }
 
