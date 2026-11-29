@@ -87,6 +87,7 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+mod fetchmem;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
