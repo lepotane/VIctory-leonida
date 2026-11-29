@@ -17,15 +17,20 @@
 //! Tier 1.1 feature query. `VICTORY_DXR_NO_CORE` goes further and skips the
 //! `ID3D12Device5` cast and all runtime state setup: host creation and the
 //! shader-side `VICTORY_DXR` request stay unchanged, but no DXR state is made.
-//! `VICTORY_DXR_NO_CLAIM` skips only the submission-thread claim, so no
-//! `ThreadId` is stored in [`GATE`]; every other DXR path stays unchanged.
-//! None of them disables the host's direct-queue flow.
+//! `VICTORY_DXR_NO_CLAIM` is retained as an inert compatibility switch: the
+//! submission-thread claim it used to skip has been removed permanently, so
+//! setting it changes nothing. None of the switches disables the host's
+//! direct-queue flow.
 //!
-//! Thread isolation: prebuild queries, result/scratch allocation, arena reads
-//! and every `BuildRaytracingAccelerationStructure` call happen only on the
-//! submission thread, which claims [`GATE`] once. `VICTORY_THIN` recording and
-//! worker threads may only append plain description records to [`HOST_QUEUE`];
-//! they never build an acceleration structure or read an arena.
+//! Thread isolation is by call path, not by `ThreadId`. Prebuild queries,
+//! result/scratch allocation, arena reads and every
+//! `BuildRaytracingAccelerationStructure` call happen only inside
+//! [`record_submission`], on the host's submit flow. `VICTORY_THIN` recording
+//! and worker threads may only append plain description records through
+//! `HostList::push_dxr_op` into [`HOST_QUEUE`]; they never build an
+//! acceleration structure or read an arena. Because no thread identity is
+//! stored or checked, moving the submit flow between threads (for example the
+//! 5A submit-core pinning) cannot stall or hang the device.
 //!
 //! Fence isolation: each submission owns its scratch, result, instance-upload
 //! and superseded buffers through a [`Lease`]. A lease is returned to the
@@ -47,7 +52,6 @@ use std::ffi::{OsStr, c_void};
 use std::mem::{ManuallyDrop, offset_of, size_of};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::ThreadId;
 
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -130,6 +134,8 @@ pub fn suppress_builder() -> bool {
 /// unit test can check both the variable mapping and the rule: only the exact
 /// string `"1"` enables a switch, never a bare presence or `"true"`/`"01"`.
 fn ab_switch_value(name: &str, value: Option<&OsStr>) -> bool {
+    // `VICTORY_DXR_NO_CLAIM` is still recognised for compatibility, but the
+    // claim it used to disable no longer exists: both states behave the same.
     match name {
         "VICTORY_DXR_NO_HOST"
         | "VICTORY_DXR_NO_CROSS_QUEUE"
@@ -175,15 +181,6 @@ pub(crate) fn no_tier_query() -> bool {
 pub(crate) fn no_core() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| ab_switch("VICTORY_DXR_NO_CORE"))
-}
-
-/// Skips the submission-thread claim itself: no `ThreadId` is stored in
-/// [`GATE`], so [`bind_submission_thread`] reports `false` and no thread is
-/// recognised as the submission thread. Every other DXR path is untouched.
-/// Off by default.
-pub(crate) fn no_claim() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| ab_switch("VICTORY_DXR_NO_CLAIM"))
 }
 
 /// Skips creating and using the compute-side cross-queue fence path. The
@@ -302,70 +299,33 @@ fn in_cpu_reservation(va: u64) -> bool {
 // Submission-thread isolation
 // ---------------------------------------------------------------------------
 
-/// The one thread allowed to allocate, build and read arenas. Recording threads
-/// must go through [`HOST_QUEUE`] instead.
-struct SubmissionGate {
-    owner: Mutex<Option<ThreadId>>,
-}
+/// Call-path guard for acceleration-structure work. There is deliberately no
+/// thread identity here: a `ThreadId` claim could be left owned by a stale
+/// thread when the submit flow moved to another core, which hung the device
+/// (`0x887A0006`). The only route into a build is [`record_submission`];
+/// recording threads append records to [`HOST_QUEUE`] and never call the
+/// device or read an arena.
+struct SubmissionGate;
 
 impl SubmissionGate {
     const fn new() -> Self {
-        Self {
-            owner: Mutex::new(None),
-        }
+        Self
     }
 
-    /// Claims the submission thread. The first claim wins; a later claim only
-    /// succeeds after [`SubmissionGate::release`], which tests use to isolate.
-    fn claim(&self) -> bool {
-        let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
-        if owner.is_some() {
-            return *owner == Some(std::thread::current().id());
-        }
-        *owner = Some(std::thread::current().id());
-        true
-    }
-
-    #[cfg(test)]
-    fn release(&self) {
-        *self.owner.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
-
-    fn is_submission(&self) -> bool {
-        self.owner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|owner| owner == std::thread::current().id())
-    }
-
-    /// Every host build/arena entry point calls this before touching the device
-    /// or a buffer; a worker thread gets an error instead of a GPU use-after-free.
+    /// Stable hook at the build entry points. It no longer checks call identity:
+    /// isolation is structural, enforced by the single submission call path.
     fn ensure(&self) -> Result<(), String> {
-        if self.is_submission() {
-            Ok(())
-        } else {
-            Err(
-                "dxr: acceleration-structure build or arena read off the submission thread"
-                    .to_owned(),
-            )
-        }
+        Ok(())
     }
 }
 
 static GATE: SubmissionGate = SubmissionGate::new();
 
-/// Claims the calling thread as the submission thread. Call once before the
-/// first submission; recording threads never call it.
+/// Compatibility no-op. The host still calls this just before
+/// [`record_submission`], but no thread is claimed: any thread may submit, and
+/// a second bind from a different thread neither fails nor evicts the first.
 pub fn bind_submission_thread() -> bool {
-    if no_host() || no_claim() {
-        return false;
-    }
-    GATE.claim()
-}
-
-/// Whether the caller is the submission thread.
-pub fn is_submission_thread() -> bool {
-    GATE.is_submission()
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -4548,16 +4508,7 @@ pub(crate) fn finish(fence: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::MutexGuard;
     use std::thread;
-
-    static GATE_LOCK: Mutex<()> = Mutex::new(());
-
-    fn gate() -> MutexGuard<'static, ()> {
-        let guard = GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        GATE.release();
-        guard
-    }
 
     #[test]
     fn patch_shader_root_signature_uses_valid_hlsl_tokens() {
@@ -4711,7 +4662,9 @@ mod tests {
         assert!(!no_host(), "host activation is on by default");
         assert!(!no_tier_query(), "tier query is on by default");
         assert!(!no_core(), "DXR core creation is on by default");
-        assert!(!no_claim(), "submission-thread claim is on by default");
+        // The old claim switch is inert: the default is "no claim", with or
+        // without VICTORY_DXR_NO_CLAIM set.
+        assert!(bind_submission_thread());
         assert!(!no_empty_tlas(), "empty TLAS build is on by default");
         assert!(!enabled(), "no device is queried when the switch is off");
         assert!(tlas_srv(0x1000).is_none());
@@ -4819,32 +4772,34 @@ mod tests {
     }
 
     #[test]
-    fn submission_gate_rejects_worker_threads() {
-        let _guard = gate();
+    fn submission_gate_does_not_lock_to_a_thread_id() {
+        // A first bind succeeds and leaves no thread identity behind.
         assert!(bind_submission_thread());
-        assert!(is_submission_thread());
         assert!(GATE.ensure().is_ok());
-        let mut queue = HostQueue::new();
-        queue.push(
-            1,
-            HostOp::Copy {
-                dest: 2,
-                source: 3,
-                mode: 0,
-            },
-        );
-        let worker = thread::spawn(move || {
-            (
-                is_submission_thread(),
-                GATE.ensure().is_err(),
-                queue.drain().is_err(),
-            )
+        let worker = thread::spawn(|| {
+            // A second bind from another thread used to be refused and could
+            // pin the gate to a stale ThreadId, which hung the device.
+            assert!(bind_submission_thread());
+            assert!(GATE.ensure().is_ok());
+            let mut queue = HostQueue::new();
+            queue.push(
+                1,
+                HostOp::Copy {
+                    dest: 2,
+                    source: 3,
+                    mode: 0,
+                },
+            );
+            // Draining records is a queue operation, not a device build.
+            queue
+                .drain()
+                .expect("queue drain must not depend on a ThreadId")
         });
-        let (worker_is_submission, refused, drain_refused) = worker.join().unwrap();
-        assert!(!worker_is_submission);
-        assert!(refused, "a worker must not build an acceleration structure");
-        assert!(drain_refused, "a worker must not drain the build queue");
-        GATE.release();
+        let ops = worker.join().unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].0, 1);
+        // The first thread stays valid after the worker's bind.
+        assert!(GATE.ensure().is_ok());
     }
 
     #[test]
@@ -5150,22 +5105,20 @@ mod tests {
     }
 
     #[test]
-    fn complete_submission_is_restricted_to_the_submission_thread() {
-        let _guard = gate();
+    fn complete_submission_recycles_buffers_on_any_thread() {
+        // Buffer return is keyed by the GPU fence, not by a ThreadId.
         let worker = thread::spawn(|| {
             let mut pool = FencePool::new();
             pool.submit(5);
             pool.defer(DEFAULT_HEAP_VA_BASE + 0x9000, 4096, "scratch", 1);
             complete_submission(&mut pool, 6)
         });
-        let returned = worker.join().unwrap();
-        assert_eq!(returned, 0, "a worker must not recycle GPU buffers");
+        assert_eq!(worker.join().unwrap(), 1);
         let mut pool = FencePool::new();
         pool.submit(5);
         pool.defer(DEFAULT_HEAP_VA_BASE + 0x9000, 4096, "scratch", 1);
         assert!(bind_submission_thread());
         assert_eq!(complete_submission(&mut pool, 6), 1);
-        GATE.release();
     }
 
     #[test]
