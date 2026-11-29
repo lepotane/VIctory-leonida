@@ -2810,6 +2810,20 @@ fn infoqueue_probe() -> bool {
     })
 }
 
+/// Whether to turn on the D3D12 debug layer *only* so [`infoqueue_probe`] can
+/// read validation messages. Unlike `VICTORY_D3D12_DEBUG` (which is much
+/// slower), this is off by default and needs either the exact switch
+/// `VICTORY_DXR_INFOQUEUE=1`, or native DXR together with `VICTORY_RT_TRACE=1`.
+/// Cached: a default run never calls `D3D12GetDebugInterface` for this.
+pub(crate) fn infoqueue_debug_layer() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        enabled_by(std::env::var_os("VICTORY_DXR_INFOQUEUE").as_deref())
+            || (enabled_by(std::env::var_os("VICTORY_DXR").as_deref())
+                && enabled_by(std::env::var_os("VICTORY_RT_TRACE").as_deref()))
+    })
+}
+
 /// 0 = untouched, 1 = before the first BLAS build, 2 = after it, 3 = at Close.
 static PROBE_PHASE: AtomicU8 = AtomicU8::new(0);
 
@@ -2910,9 +2924,13 @@ fn probe_first_build(device: &ID3D12Device, after: bool) {
             );
         }
     }
+    // `ClearStoredMessages` returns no HRESULT here, so read the queue back
+    // to log the result of the clear rather than just the call.
     unsafe { queue.ClearStoredMessages() };
+    let remaining = unsafe { queue.GetNumStoredMessagesAllowedByRetrievalFilter() };
     tracing::warn!(
         target: "victory_gpu::dxr",
+        remaining,
         "dxr: InfoQueue drained after first BLAS build"
     );
 }

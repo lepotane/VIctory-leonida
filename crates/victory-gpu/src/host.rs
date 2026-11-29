@@ -879,6 +879,25 @@ fn create() -> windows::core::Result<Host> {
                 tracing::info!("GPU-based validation on");
             }
         }
+        // DXR-only diagnostics: turn on the debug layer before the device is
+        // made, so the InfoQueue probe after the first BLAS build can read
+        // D3D12 validation messages. This is separate from
+        // `VICTORY_D3D12_DEBUG` (which slows every frame) and defaults off:
+        // `VICTORY_DXR_INFOQUEUE=1`, or `VICTORY_DXR=1` with
+        // `VICTORY_RT_TRACE=1`. A missing layer only warns; the run goes on.
+        if !debug && crate::dxr::infoqueue_debug_layer() {
+            let mut layer: Option<ID3D12Debug> = None;
+            match D3D12GetDebugInterface(&mut layer) {
+                Ok(()) => {
+                    layer.iter().for_each(|l| l.EnableDebugLayer());
+                    tracing::info!("D3D12 debug layer on for the DXR InfoQueue probe (short diagnostic runs only)");
+                }
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "no D3D12 debug layer for the DXR InfoQueue probe; continuing without validation messages"
+                ),
+            }
+        }
         // Diagnostics: device-removed data (the command that faulted, the
         // faulting address), read when the device is removed.
         if dred_any() {
