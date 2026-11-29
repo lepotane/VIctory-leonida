@@ -88,7 +88,6 @@ pub(super) trait Work: Send {
     /// A mark taken when an entry that runs is put in the line (by the thread
     /// that puts it, before the line's lock): the round of the heaps' records
     /// begun after that (`crate::heap_marks`). 0: none.
-
     fn mark_now() -> u64 {
         0
     }

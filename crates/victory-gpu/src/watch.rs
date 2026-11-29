@@ -1377,7 +1377,6 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// this asking's number, which is higher than any in the list but those the
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
-
 /// Write-watch askings about different pages go to the kernel side by side
 /// (`VICTORY_WATCH_APART=1`, off by default). With the switch only the 64 KiB
 /// pages in question are claimed while the kernel and the guards answer; the
@@ -2906,8 +2905,6 @@ impl Guards {
     }
 
     /// A write fault opened `block`.
-
-    /// A write fault opened `block`.
     fn opened(&self, block: usize) {
         self.opened_at(block, std::time::Instant::now());
     }
@@ -3292,7 +3289,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         // is (`OPENING`).
         if unsettled(block, block + 1) {
             if let Some((from, to)) = run.take() {
-                protect(&mut g, from, to);
+                protect(&g, from, to);
             }
             continue;
         }
@@ -4192,7 +4189,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
-    open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
+    open(&title_memory_changed(at, len), at, at.saturating_add(len));
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is

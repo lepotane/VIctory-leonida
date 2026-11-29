@@ -275,7 +275,6 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
 /// [`begin_sync_heaps`] for a submission that needs round `mark` (one that
 /// began after what it reads was written, `crate::heap_marks`): asked for if
 /// it has not been. 0: as [`begin_sync_heaps`].
-
 #[cfg(windows)]
 pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
     if mark == 0 || !sync_aside() {
@@ -307,7 +306,6 @@ pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
 /// asked for if none is waiting to begin (at the title's submit: the round
 /// runs while the submission waits in the line). 0 if the records are not
 /// synced by a thread of their own (or it has not started yet).
-
 #[cfg(windows)]
 pub(crate) fn round_after_now() -> u64 {
     if !sync_aside() {
@@ -334,7 +332,6 @@ pub(crate) fn round_after_now() -> u64 {
 
 /// The number of the first round that begins after this call, not asked for
 /// ([`begin_sync_heaps_after`] asks for it if nobody did).
-
 #[cfg(windows)]
 pub(crate) fn round_mark() -> u64 {
     if !sync_aside() {
