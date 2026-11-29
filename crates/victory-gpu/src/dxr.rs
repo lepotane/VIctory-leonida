@@ -4177,6 +4177,30 @@ fn consume_batch(pending: &mut VecDeque<HostOp>, count: usize) {
     let _ = pending.drain(..n);
 }
 
+/// Resolves the allocator owner for one submission. A completed submission
+/// from the free pool donates its allocator; a fresh owner is created only
+/// when the pool is empty. The selected allocator is reset exactly once
+/// before the caller records into it: D3D12 forbids reusing an allocator that
+/// was not reset after its previous submission completed. `create` and
+/// `reset` are injected so the reuse policy and the single-reset rule are
+/// testable without a device. A failed reset discards the owner instead of
+/// handing it back to the caller's pool.
+fn prepare_allocator<A>(
+    recycled: Option<A>,
+    create: impl FnOnce() -> Option<A>,
+    reset: impl FnOnce(&A) -> bool,
+) -> Option<A> {
+    let owner = match recycled {
+        Some(owner) => owner,
+        None => create()?,
+    };
+    if reset(&owner) {
+        Some(owner)
+    } else {
+        None
+    }
+}
+
 /// Replays the bridge's queued descriptions on the submission thread. The
 /// host list carrying these builds is appended after the title's lists in the
 /// same submission, so every guest producer has finished recording. Only a
@@ -4206,30 +4230,47 @@ pub(crate) fn record_submission(
     }
     let began = rt_trace().then(std::time::Instant::now);
     let device = state.core.as_ref().unwrap().device.clone();
-    // Command allocators are reused only after their fence has completed.
-    let Some(allocator) = (unsafe {
-        device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT)
-            .ok()
-    }) else {
+    // A submission returned by finish() has had its fence completed, so its
+    // allocator may be reset and recorded into again. Creating one while the
+    // pool is non-empty only leaks allocator objects until the 20-submission
+    // device failure. Reset the chosen allocator once, whichever its source.
+    let Some(mut sub) = prepare_allocator(
+        state.free_submissions.pop(),
+        || {
+            // SAFETY: fresh allocator from the live host device.
+            let Ok(allocator) = (unsafe {
+                device.CreateCommandAllocator::<ID3D12CommandAllocator>(
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                )
+            }) else {
+                return None;
+            };
+            Some(DxrSubmission {
+                fence: 0,
+                tlas_epoch: 0,
+                allocator,
+                resources: Vec::new(),
+                kept_shadows: Vec::new(),
+                readbacks: Vec::new(),
+                compact_readbacks: Vec::new(),
+            })
+        },
+        // SAFETY: the allocator is idle here, either freshly created or
+        // retired by a fence that has already completed.
+        |sub| unsafe { sub.allocator.Reset() }.is_ok(),
+    ) else {
+        // A failed reset discards the submission; it is never returned to
+        // the free pool or used to create a command list.
         return false;
     };
-    let mut sub = state.free_submissions.pop().unwrap_or_else(|| DxrSubmission {
-        fence: 0,
-        tlas_epoch: 0,
-        allocator,
-        resources: Vec::new(),
-        kept_shadows: Vec::new(),
-        readbacks: Vec::new(),
-        compact_readbacks: Vec::new(),
-    });
     sub.fence = fence;
     sub.tlas_epoch = 0;
     sub.resources.clear();
     sub.kept_shadows.clear();
     sub.readbacks.clear();
     sub.compact_readbacks.clear();
-    // SAFETY: fresh command objects created from the live host device, or a
-    // retired allocator whose fence has already completed.
+    // SAFETY: command objects are created from the live host device with an
+    // allocator that was just reset and whose fence has completed.
     let Ok(list): Result<ID3D12GraphicsCommandList, _> = (unsafe {
         device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &sub.allocator, None)
     }) else {
@@ -4508,7 +4549,96 @@ pub(crate) fn finish(fence: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::thread;
+
+    #[derive(Clone)]
+    struct FakeAllocatorOwner {
+        resets: Rc<Cell<usize>>,
+    }
+
+    #[test]
+    fn recycled_allocator_is_reset_once_and_no_fresh_one_is_created() {
+        let resets = Rc::new(Cell::new(0));
+        let created = Rc::new(Cell::new(0));
+        let owner = prepare_allocator(
+            Some(FakeAllocatorOwner {
+                resets: Rc::clone(&resets),
+            }),
+            || {
+                created.set(created.get() + 1);
+                Some(FakeAllocatorOwner {
+                    resets: Rc::clone(&resets),
+                })
+            },
+            |owner| {
+                owner.resets.set(owner.resets.get() + 1);
+                true
+            },
+        )
+        .expect("a completed allocator must be accepted");
+        assert_eq!(
+            created.get(),
+            0,
+            "no wasted allocator while the pool is non-empty"
+        );
+        assert_eq!(
+            owner.resets.get(),
+            1,
+            "reset must run exactly once before recording"
+        );
+    }
+
+    #[test]
+    fn empty_pool_creates_one_allocator_and_resets_it_once() {
+        let resets = Rc::new(Cell::new(0));
+        let created = Rc::new(Cell::new(0));
+        let owner = prepare_allocator(
+            None::<FakeAllocatorOwner>,
+            || {
+                created.set(created.get() + 1);
+                Some(FakeAllocatorOwner {
+                    resets: Rc::clone(&resets),
+                })
+            },
+            |owner| {
+                owner.resets.set(owner.resets.get() + 1);
+                true
+            },
+        )
+        .expect("a fresh allocator must be accepted");
+        assert_eq!(
+            created.get(),
+            1,
+            "create exactly one allocator for an empty pool"
+        );
+        assert_eq!(
+            owner.resets.get(),
+            1,
+            "reset must run exactly once before recording"
+        );
+    }
+
+    #[test]
+    fn failed_reset_discards_the_allocator() {
+        let resets = Rc::new(Cell::new(0));
+        let owner = prepare_allocator(
+            Some(FakeAllocatorOwner {
+                resets: Rc::clone(&resets),
+            }),
+            || -> Option<FakeAllocatorOwner> { panic!("must not create while recycling") },
+            |owner| {
+                owner.resets.set(owner.resets.get() + 1);
+                false
+            },
+        );
+        assert!(
+            owner.is_none(),
+            "a failed reset must not reach recording or the pool"
+        );
+        assert_eq!(resets.get(), 1);
+    }
 
     #[test]
     fn patch_shader_root_signature_uses_valid_hlsl_tokens() {
