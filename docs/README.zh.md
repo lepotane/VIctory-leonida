@@ -146,8 +146,9 @@ cargo xtask policy
 | DXR 状态 | `DXR-STATE 86 trace / 52 lifted / 8 pre-shrink / 34 software`；默认未开启 |
 | `translate --validate`（开启 `VICTORY_PORT_CBV=1`） | 与 W32 相同的计数（`26177/26177`、CS `2763/2763`）；无着色器回归 |
 | `translate --validate`（开启 `VICTORY_PORT_RT=1`） | 关闭时旧路径不变；可选提交路径不改变着色器表 |
-| 单元测试（最近一轮） | shader `356/0`、gpu `511/0`、hle `183/0` |
-| 资产策略 | `308 files ok`、`policy=0` |
+| 单元测试（最近一轮） | shader `367/0`、gpu `523/0`、hle `183/0` |
+| 资产策略 | `313 files ok`、`policy=0` |
+| `translate --validate` 用时（预热，配对） | 基线 `67.9 s` -> 第 13C-1 波 `63.3 s` |
 | 实机关卡 | 10/10，均为 `EXITCODE=0` |
 
 > 📐 **测量定义：** 独立的 `translate --validate` 计数按设计保持 `8694/8765`；这 71 个程序只有与像素着色器链接后才有效。臆造配对属于推测行为，故未进行。见 [VALIDATION.md](VALIDATION.md)。

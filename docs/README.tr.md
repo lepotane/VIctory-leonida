@@ -146,8 +146,9 @@ cargo xtask policy
 | DXR durumu | `DXR-STATE 86 trace / 52 lifted / 8 pre-shrink / 34 software`; varsayılan açık değil |
 | `translate --validate` (`VICTORY_PORT_CBV=1` açık) | W32 ile aynı sayaçlar (`26177/26177`, CS `2763/2763`); shader regresyonu yok |
 | `translate --validate` (`VICTORY_PORT_RT=1` açık) | kapalıyken eski yol değişmedi; opt-in submit yolu shader tablolarını değiştirmiyor |
-| Birim testleri (son tur) | shader `356/0`, gpu `511/0`, hle `183/0` |
-| Asset policy | `308 files ok`, `policy=0` |
+| Birim testleri (son tur) | shader `367/0`, gpu `523/0`, hle `183/0` |
+| Asset policy | `313 files ok`, `policy=0` |
+| `translate --validate` süresi (sıcak, eşleştirilmiş) | taban `67.9 s` -> Dalga 13C-1 `63.3 s` |
 | Canlı kapılar | 10/10 kapı `EXITCODE=0` |
 
 > 📐 **Ölçüm tanımı:** bağımsız `translate --validate` sayacı tasarım gereği `8694/8765` kalır; 71 program yalnızca pixel shader ile bağlandığında doğrulanır. Keyfi eşleştirme spekülatif olacağından yapılmamıştır. Bkz. [VALIDATION.md](VALIDATION.md).

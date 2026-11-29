@@ -53,6 +53,13 @@ This document lists measured or recorded shortcomings without exaggeration. "NO-
 - PowerShell 5.1 case-insensitive `-match` could not catch the `I` in `VICTORY_*`, so the first four Wave 13A runs did not apply the switches; the harness was fixed to `-cmatch` and the runs repeated. A similar trap remains in `w6-live-test.ps1`.
 - `Select-String -InputObject` does not count lines in an array, so older harnesses could report a misleading `ERROR=0`; the new harness counts line by line.
 
+## 6.1 Wave 13C-1 measurement limits
+
+- The 10x figure is the per-shader lowering work on the upstream `39f0` case; a whole `translate --validate` run is dominated by container walking and only improved from `68.12/67.66 s` to `62.95/63.58 s` here. The isolated shader with an empty cache went from `14.97 s` to `12.33 s`, about 12 s of which is the container walk.
+- Wave64 `VICTORY_WAVE_FOLDED` folding does not exist in this tree, so the upstream empty-cache foliage fold-order fix (`05d1c564`) was not applicable. Static cold-cache captures showed no visible foliage artifact, but a single frame cannot prove the absence of one-frame flicker.
+- The stacked opt-in run measured `19.7 FPS / 50.8 ms` with zero errors, but the same set measured `19.7 FPS` in Wave 13B-4 and `PORT_RT` (counters `0.00`) and smart ReBAR (`0 moved`) did not trigger in this scene. None of those switches was promoted to a default.
+- `VICTORY_ALIAS_RT` stays off by default; the depth-twin fix only applies when it is enabled. `VICTORY_WAVE_WIDE=last` covers a single console wave per group; the upstream multi-wave half-meet form is not present here.
+
 ## 7. Out of scope
 
 - No launcher, downloadable package, executable or proprietary asset exists in this repository. The user supplies their own files and working environment.

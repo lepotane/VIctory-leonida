@@ -54,6 +54,17 @@ Detection alone never changes a default. For example, the low-VRAM suggestion `c
 | `VICTORY_PORT_CBV` | off | 13B-3.2: `=1` reads constant buffers as raw bytes through their slots' twins (root ones as root SRVs), removing per-submission fills. Surface-drop risk on 8 GB NVIDIA cards is not measured here; the shader cache gets a separate key only while on, so default caches are unchanged. |
 | `VICTORY_PORT_RT` | off | 13B-4.1: `=1` lets a copy at its place block a submission only when it stands ahead of a card step that reads or writes its bytes; a fill behind such a copy in the same list takes its bytes from the copy's upload source. Prints a `renderer port RT (VICTORY_PORT_RT=...) per frame` evidence line. `VICTORY_RT_STAMPS=1` (diagnostics builds) times each compute dispatch. Unset keeps the old behaviour. |
 | `VICTORY_RT_STAMPS` | off | 13B-4.1 diagnostics only: `=1` stamps compute dispatches on the card and logs per-frame time by builder / walkers / other and by pipeline. |
+| `VICTORY_WAVE_STRICT_DIGESTS` | off | 13C-1.1: comma-separated 32-hex DXBC digests treated as `VICTORY_WAVE_LOCAL=idiom`. In the shader cache key only while set. |
+| `VICTORY_WAVE_NOLOCAL_DIGESTS` | off | 13C-1.1: comma-separated digests for which no local-wave form is tried. In the cache key only while set. |
+| `VICTORY_WAVE_IDIOM_FIRST` | off | 13C-1.1: `=1` tries the exact allocation idiom before the exchange forms. In the cache key only while set. |
+| `VICTORY_WAVE_WHY` | off | 13C-1.1 diagnostics: `WAVE64-DIGEST`, digest-bearing `WAVE64-RETRY`, `WAVE-LDS` and `HASH-DIGEST` lines map pipeline hashes to DXBC digests. |
+| `VICTORY_WAVE_WIDE` | unset / `1` | 13C-1.1 adds `=last`: the wave-wide form runs only after every other form refused a compute program. Unset and `=1` are unchanged. |
+| `VICTORY_MINMAX_NONZERO` | off | 13C-1.1: exact float max/min with a nonzero-magnitude constant. In the cache key only while set. |
+| `VICTORY_MED3_CLAMP` | off | 13C-1.1: med3(x, lo, hi) as min(max(x, lo), hi) for normal or infinite bounds. In the cache key only while set. |
+| `VICTORY_FETCH_STEPDOWN` | on | 13C-1.1: step a failed fetch/readback allocation down through smaller sizes and skip instead of ending the process; `=0` restores the single fatal try. |
+| `VICTORY_IDLE_RECLAIM` | on | 13C-1.2: pressure-only idle list trimming and fetch peak shrinking; `=0` restores the old retention. |
+| `VICTORY_SCRATCH_AT_LANDING` | on | 13C-1.2: a landed list gives its scratch chunks to the next lists; `=0` waits for its reset. |
+| `VICTORY_LAZY_TWINS` | off | 13C-1.2: `=1` restores lazy depth-twin creation; by default the twin exists at the first question in the alias-RT path to avoid stale-content block artifacts. `VICTORY_ALIAS_RT` stays opt-in. |
 | `VICTORY_SUBMIT_CORE` | on (pinning) | Physical-core pinning confirmed in every clean run |
 | `VICTORY_HOST_WAVE` | profile setting | W32/W64 validate gates run every round; 2 known TGSM limits |
 | `VICTORY_AMBIENT_FLOOR` | `0.42` (profile) | Partial dark-scene mitigation; issue remains → [KNOWN-LIMITS.md](KNOWN-LIMITS.md) |

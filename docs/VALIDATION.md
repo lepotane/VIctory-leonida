@@ -194,6 +194,25 @@ Live A/B used the same `VICTORY_KEYS`, scene window and final binary, about 187 
 
 Activation evidence: `renderer port RT (VICTORY_PORT_RT=1) per frame: ... 0.00 let through by the order, 0.00 cut behind the copy, 0.00 left to wait ... 0.0 fills ...` in both B and D, so the `BEHIND_PLACED` path never triggered in this scene. Run C logged `renderer port 1 (VICTORY_PORT_CONSTANTS=1): 1 regions ... 185 MB ... 1 title buffers and windows placed in them` and `renderer port 5 (VICTORY_PORT_CBV=1) per frame: 0 tables' constant buffers read by the card in place ... 1-2 not on 16 bytes`, so the in-place CBV counter stayed at zero even with port 1 active. The median difference between A and B is therefore not evidence for the switch. Port RT stays **opt-in and off by default** (NO-GO for a default); the shields are **GO as default safety guards** with no crash, surface drop or visual artifact. Default DXR remains NO-GO and the DXR code was not touched.
 
+### Wave 13C-1 - 10x lowering, translator v7/v8, digest wave controls and memory guards
+
+Two focused packages from `DoubleGhosty-cool_fox@6ec6bb8` and `trustno1-VIctory-NVIDIA@716a0c99`. The lowering index (`6f633e4`) builds `read_as_number` and `computed_with` lookup tables once per program; per-DXBC-digest wave switches (`01dd4837`) and exact float rewrites (`92bbd73`, `059d401`) are opt-in and cache-keyed; relay/OOM/rename guards are default active. On the memory side `1b4b6cd4` restores pressure-only idle trimming, scratch release at landing and fetch peak shrinking, `d7c2d8a7` reserves 393,216 dynamic slots on capped heaps, and `4ffb47bb` creates alias-RT depth twins before the first sync. The upstream `05d1c564` fold-order fix is **not applicable**: this tree has no wave64 folding subsystem. `VICTORY_ALIAS_RT` remains opt-in and off by default.
+
+All ten gates finished with `EXITCODE=0`: clippy with **0 new warnings** (71 warning lines vs 72 before), shader `367/0` (+11), gpu `523/0` (+12), hle `183/0`; W32, W64, W32+DXR and W32+`VICTORY_PORT_CBV=1` translate with zero counter regression (`14259/14259` VS/PS, `2763/2763` CS, `8694/8765` MS; W64 CS `2761/2763` known limits); `translate --linked` **71/71**; release build with diagnostics off and `victory.exe`/`victory_rtx.exe` SHA-256 `365CA3F8F6826CFE3B31C2BB1F945F6C695C459223CD83A773A16E7E7E42AD74`; `cargo xtask policy` **313 files ok, 0 violations**.
+
+Warm paired `translate --validate` timing: baseline `68.12 s / 67.66 s`, Wave 13C-1 `62.95 s / 63.58 s` (about 6-8 % on the whole run, which is dominated by container walking). The isolated `39f0e9ae` shader with an empty cache went from `14.97 s` to `12.33 s`, most of which is the container walk.
+
+Live A/B used the same `VICTORY_KEYS`, scene window and binary, about 187 s (132-135 s gameplay), with HWND-only captures at 120 s and 150 s. Error counters were zero in every run.
+
+| Run | Switches | Median FPS | 1% low | Median ms | p99 ms | RAM WS / commit | Visual |
+|---|---|---:|---:|---:|---:|---:|---|
+| A default SDR | 13C-1 defaults, alias off | `14.2` | `0.7` | `70.4` | `1382.7` | `33.2 / 41.76 GB` | clean face / cabin |
+| B stacked | `ALIAS_RT`, `READBACK_POOL`, `BURY_ASIDE`, `LAND_ASIDE`, `BAR_SMART_MB=512`, `PORT_RT` | `19.7` | `3.3` | `50.8` | `306.3` | `31.98 / 41.35 GB` | clean face / plane / trees / grass, 0 block artifacts |
+| C cold-cache smoke | empty `VICTORY_CACHE_DIR`, 80 s | `30` (14 samples) | `0.4` | `152` | `2629.8` | `23.73 / 30.15 GB` | no capture below the 120 s threshold |
+| C2 cold-cache shot | same empty cache, 150 s | `20.5` | `0.1` | `48.7` | `6982.3` | `25.09 / 33.06 GB` | clean face / car interior / foliage through window |
+
+Run B shows no regression or visual degradation, but the stacked set already produced `19.7 FPS` in Wave 13B-4, and `PORT_RT` again logged `0.00` counters while smart ReBAR logged `0 moved in, 0 out`; no new default is justified. A single static cold-cache frame cannot prove the absence of one-frame foliage flicker, so the upstream fold-order fix is reported as **not applicable** rather than claimed as verified. `VICTORY_ALIAS_RT` stays opt-in and off by default; default DXR remains NO-GO.
+
 ## 4. Measurements not performed
 
 The following were not proven, so they did not change any default:

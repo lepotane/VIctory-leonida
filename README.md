@@ -146,8 +146,9 @@ cargo xtask policy
 | DXR state | `DXR-STATE 86 trace / 52 lifted / 8 pre-shrink / 34 software`; not enabled by default |
 | `translate --validate` with `VICTORY_PORT_CBV=1` | same counters as W32 (`26177/26177`, CS `2763/2763`); no shader regression |
 | `translate --validate` with `VICTORY_PORT_RT=1` | old path unchanged with the switch unset; opt-in submit path has no shader-table changes |
-| Unit tests (last round) | shader `356/0`, gpu `511/0`, hle `183/0` |
-| Asset policy | `308 files ok`, `policy=0` |
+| Unit tests (last round) | shader `367/0`, gpu `523/0`, hle `183/0` |
+| Asset policy | `313 files ok`, `policy=0` |
+| `translate --validate` time (warm, paired) | baseline `67.9 s` -> Wave 13C-1 `63.3 s` (whole run); the indexed lowering removes about 90 % of the per-shader lowering work |
 | Live gates | 10/10 with `EXITCODE=0` |
 
 > 📐 **Measurement definition:** the standalone `translate --validate` counter stays at `8694/8765` by design; those 71 programs validate only when linked with a pixel shader. Inventing arbitrary pairings would be speculative. See [docs/VALIDATION.md](docs/VALIDATION.md).
@@ -158,7 +159,7 @@ cargo xtask policy
 
 A new optimization becomes a default only when alternating A/B runs on the same hardware and the same scene window show a consistent improvement in median and p99, with no regression elsewhere. Anything without median evidence, with only a p99 gain, or unverified on another hardware class stays behind a `VICTORY_*` switch. When the hardware class cannot be identified, the conservative path is chosen; 8 GB VRAM and AMD paths were not measured in this session, so defaults were not changed.
 
-🟢 `VICTORY_TEXTURE_MAX_SIZE` · 🟢 `VICTORY_BVH_INPUT_SKIP` · 🟢 `VICTORY_ASK_RESERVATION` · 🟢 `VICTORY_BURY_ASIDE` · 🟢 `VICTORY_LAND_ASIDE` · 🟢 `VICTORY_PORT_GUARD` · 🟢 `VICTORY_PORT_JOURNAL` · 🟢 `VICTORY_TEXTURE_ROOM_EXACT` · 🟢 `VICTORY_ARENA_LINE` · 🟢 `VICTORY_ARENA_BUDGET` · 🟢 `VICTORY_PRESSURE_CARD_PERCENT` · 🟢 `VICTORY_ALIAS_RT` · 🟢 `VICTORY_READBACK_POOL` · 🟢 `VICTORY_BAR_SMART_MB` · 🟢 `VICTORY_PORT_CBV` · 🟢 `VICTORY_PORT_RT` · 🔴 `VICTORY_DXR` (off by default)
+🟢 `VICTORY_WAVE_STRICT_DIGESTS` · 🟢 `VICTORY_WAVE_NOLOCAL_DIGESTS` · 🟢 `VICTORY_WAVE_IDIOM_FIRST` · 🟢 `VICTORY_WAVE_WIDE=last` · 🟢 `VICTORY_MINMAX_NONZERO` · 🟢 `VICTORY_MED3_CLAMP` · 🟢 `VICTORY_IDLE_RECLAIM` · 🟢 `VICTORY_SCRATCH_AT_LANDING` · 🟢 `VICTORY_LAZY_TWINS` · 🟢 `VICTORY_TEXTURE_MAX_SIZE` · 🟢 `VICTORY_BVH_INPUT_SKIP` · 🟢 `VICTORY_ASK_RESERVATION` · 🟢 `VICTORY_BURY_ASIDE` · 🟢 `VICTORY_LAND_ASIDE` · 🟢 `VICTORY_PORT_GUARD` · 🟢 `VICTORY_PORT_JOURNAL` · 🟢 `VICTORY_TEXTURE_ROOM_EXACT` · 🟢 `VICTORY_ARENA_LINE` · 🟢 `VICTORY_ARENA_BUDGET` · 🟢 `VICTORY_PRESSURE_CARD_PERCENT` · 🟢 `VICTORY_ALIAS_RT` · 🟢 `VICTORY_READBACK_POOL` · 🟢 `VICTORY_BAR_SMART_MB` · 🟢 `VICTORY_PORT_CBV` · 🟢 `VICTORY_PORT_RT` · 🔴 `VICTORY_DXR` (off by default)
 
 📄 Full list, defaults and rationale: [docs/SWITCHES.md](docs/SWITCHES.md).
 
@@ -190,6 +191,7 @@ A new optimization becomes a default only when alternating A/B runs on the same 
 | **Wave 13B-3** (`BAR_SMART_MB` / `PORT_CBV`, opt-in) | `~187 s` / `135-141 s` | `20.1 → 20.0 / 19.3 / 20.1` | `49.7 → 50.0 / 51.7 / 50.2` | `1523.6 → 318.0 / 338.3 / 477.9` | A → B (ReBAR) / C (port 5) / D (stacked); no heat-driven moves and no in-place CBV in this scene, so no demonstrated gain; 0 errors |
 | Wave 13B-3 repeat baseline (A2) | `186.4 s` / `138 s` | `18.5` | `55.7` | `931.0` | Same binary, switches off; baseline spread of `18.5-20.1 FPS` puts the B/C differences inside noise |
 | **Wave 13B-4** (`PORT_RT` opt-in, universal shields default) | `~187 s` / `127-137 s` | `15.2 → 17.1 / 16.7 / 19.7` | `71.8 → 58.6 / 61.0 / 50.7` | `1020.2 → 291.3 / 176.6 / 169.8` | A → B (Port RT) / C (`PORT_CONSTANTS`+`PORT_CBV`) / D (stacked); Port RT counters `0.00` and CBV in-place tables `0`, so no demonstrated switch gain; shields clean, 0 errors |
+| **Wave 13C-1** (10x lowering, translator v7/v8, memory guards) | `188.8 / 188.6 s` / `132 / 135 s` | `14.2 → 19.7` | `70.4 → 50.8` | `1382.7 → 306.3` | A default → B stacked opt-in; B matches the 13B-4 stacked median and Port RT/ReBAR counters did not trigger, so no attributed gain; 0 errors, clean HWND captures |
 
 > 💾 **VRAM note:** `78,786 MB` and `107,776 MB` in the logs are cumulative upload counters, not instantaneous VRAM usage. Budget `15339 MB`, instantaneous peak `15280 MB` on the 16 GB card. Caveats: [docs/VALIDATION.md](docs/VALIDATION.md).
 
@@ -205,6 +207,7 @@ A new optimization becomes a default only when alternating A/B runs on the same 
 - 🟡 13B-3 opt-ins are not defaults: `VICTORY_BAR_SMART_MB=512` was neutral and `VICTORY_PORT_CBV=1` had a small median cost in the measured window; the heat-driven window moves and the in-place constant-buffer path did not trigger there.
 - 🟡 13B-4 `VICTORY_PORT_RT=1` logged activation but all counters were `0.00` in this scene; it stays opt-in and off. With `PORT_CONSTANTS=1` port 1 worked in place (185 MB) but `PORT_CBV` still reported `0` in-place tables. Cross-vendor shields are default-active safety guards, not performance claims.
 - 🟡 Static gates are clean, but the `clippy` baseline is `63` source warnings (no new ones).
+- 🟡 Wave 13C-1: the indexed lowering removes most of the translation work of the slow `39f0` shader, but the whole `translate --validate` run is dominated by container walking, so its warm wall time improves only from `67.9 s` to `63.3 s` here. `VICTORY_WAVE_FOLDED` wave64 folding does not exist in this tree, so the upstream empty-cache foliage fold-order fix is not applicable; the cold-cache smoke run checks foliage visually instead.
 
 📄 Details: [docs/KNOWN-LIMITS.md](docs/KNOWN-LIMITS.md).
 
