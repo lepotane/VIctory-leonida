@@ -776,6 +776,8 @@ mod tests {
                 #[cfg(windows)]
                 ambient: None,
                 #[cfg(windows)]
+                bvh_input: false,
+                #[cfg(windows)]
                 translated: OnceLock::new(),
             })
         };

@@ -58,6 +58,7 @@ Ported code keeps its `Based-on: <repo>@<sha>` trail in the commit message. Cred
 | Dalga 9 — scalar min/max SCC | `trustno1-coder/VIctory-NVIDIA` | `532127a` | `s_min`/`s_max` set SCC to the comparison of their operands, not to whether the result is zero; includes the upstream unit test `scalar_min_max_pass_the_comparison_to_conditional_select`. |
 | Dalga 9 — image query extents | `DoubleGhosty/cool_fox` | `0e525f1` | Non-cube image queries return zero for unused extents while a UAV still reports one level (`emit/lower.rs`). |
 | Dalga 9 — retranslate host wave | `DoubleGhosty/cool_fox` | `53070ae4` | `replay --retranslate` reads `VICTORY_HOST_WAVE`/`VICTORY_HOST_RDNA` instead of assuming a 64-lane RDNA host. |
+| Dalga 11S — BVH input dispatch skip | `ZigZagBoi1/ScarlettPort` (engine = GPL-3.0-or-later fork of `fxceless/victory-fork@4e17478b`) | `1cb880bc131562e8ce2888e8cd3192c27f9f27f3` | Clean-room port of the `VICTORY_BVH_INPUT_SKIP` census: compute programs whose output only feeds the structure builder are dropped while `VICTORY_BVH_BUILDER` is off. Opt-in (`=0` restores the old path); diagnostics report added. Switch names follow the `SCARLETT_*` → `VICTORY_*` fallback documented in `engine/crates/scarlett-core/src/env.rs`. |
 
 Reference-only forks consulted during Dalga 6 (no code copied): `Marvisak/VIctory`, `realblastex/flamingo`, `LoverCatys/ruff-lab`, `uiliannn/VItoriaBr`, `DoubleGhosty/cool_fox`, `Belobug/VIctory-Belobug-AMD`, `maren-halv/VIctory-DXR`, `XaviFortes/VIctory-RDNA` (all GPL-3.0).
 

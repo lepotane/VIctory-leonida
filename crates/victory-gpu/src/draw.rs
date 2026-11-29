@@ -936,6 +936,16 @@ fn dropped(pipeline: usize) {
 /// Dispatches run on the host so far.
 static DISPATCHED: AtomicU64 = AtomicU64::new(0);
 
+/// Dispatches dropped by `VICTORY_BVH_INPUT_SKIP`.
+/// Based-on: ZigZagBoi1-ScarlettPort@1cb880bc131562e8ce2888e8cd3192c27f9f27f3
+static BVH_INPUT_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// How many input dispatches a frame were dropped, in the present report.
+/// Based-on: ZigZagBoi1-ScarlettPort@1cb880bc131562e8ce2888e8cd3192c27f9f27f3
+pub(crate) fn bvh_input_report() -> u64 {
+    BVH_INPUT_SKIPPED.swap(0, Ordering::Relaxed)
+}
+
 pub(crate) fn dispatched() -> u64 {
     DISPATCHED.load(Ordering::Relaxed)
 }
@@ -3284,6 +3294,10 @@ impl State {
         };
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
+            return;
+        }
+        if crate::pipeline::bvh_input_skipped(self.pipeline as This) {
+            BVH_INPUT_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
         if !self.bind(list, p, true) {

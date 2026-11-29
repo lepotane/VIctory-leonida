@@ -991,6 +991,14 @@ extern "system" fn present(
             "frame presented (since the last line: draws and dispatches, and those run on the host)"
         );
         #[cfg(windows)]
+        if frame >= 256 && frame.is_multiple_of(256) {
+            // Based-on: ZigZagBoi1-ScarlettPort@1cb880bc131562e8ce2888e8cd3192c27f9f27f3
+            let skipped = crate::draw::bvh_input_report();
+            if skipped > 0 {
+                tracing::info!(skipped, "BVH input dispatches skipped since the last report (builder off)");
+            }
+        }
+        #[cfg(windows)]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
             tracing::info!(hits, misses, "shaders from the cache and translated so far");
