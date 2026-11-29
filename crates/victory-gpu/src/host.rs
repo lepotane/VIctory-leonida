@@ -515,7 +515,47 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
-    drop(done);
+    if !bury_aside() {
+        drop(done);
+        return;
+    }
+    // Releasing a heap or a texture is driver work; at a shot change hundreds
+    // arrive at once. A thread of their own keeps the relay thread (and the
+    // frame behind it) from waiting for all of them.
+    // Based-on: ZigZagBoi1-ScarlettPort@5328982ae6264afe0e80c108102b53eddd696be0
+    static ASIDE: OnceLock<Option<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>> = OnceLock::new();
+    let sender = ASIDE.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+        std::thread::Builder::new()
+            .name("victory-bury".into())
+            .spawn(move || {
+                for done in receive {
+                    let _released = crate::timeline::span("burying: released aside");
+                    drop(done);
+                }
+            })
+            .ok()
+            .map(|_| send)
+    });
+    // No thread (it could not start), or it is gone: here, as before.
+    match sender {
+        Some(sender) => {
+            if let Err(gone) = sender.send(done) {
+                drop(gone.0);
+            }
+        }
+        None => drop(done),
+    }
+}
+
+/// Whether retired objects are released by a helper thread. Opt-in:
+/// `VICTORY_BURY_ASIDE=1` enables it; the old relay-thread release is the
+/// default. No core affinity is set here, so `VICTORY_SUBMIT_CORE` pinning
+/// is untouched.
+/// Based-on: ZigZagBoi1-ScarlettPort@5328982ae6264afe0e80c108102b53eddd696be0
+fn bury_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BURY_ASIDE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
