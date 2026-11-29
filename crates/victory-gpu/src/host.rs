@@ -4421,6 +4421,7 @@ fn late_line(frames: f64) {
         );
     }
     card_steps::log(frames);
+    crate::port_cbv::log(frames);
     dynamic_wait_line(frames);
     crate::port::log(frames);
     crate::watch::port_guard_line(frames);

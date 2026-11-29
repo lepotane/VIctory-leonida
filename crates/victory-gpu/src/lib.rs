@@ -64,6 +64,8 @@ mod land;
 mod port;
 
 #[cfg(windows)]
+mod port_cbv;
+#[cfg(windows)]
 mod port_journal;
 
 pub mod list;
