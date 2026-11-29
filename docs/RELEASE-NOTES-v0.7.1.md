@@ -67,3 +67,7 @@ This tag marks one verified snapshot. Later changes are added in separate commit
 Unofficial and fan-made. No affiliation with the console manufacturer or the title publisher. No copyrighted files are hosted, linked or distributed.
 
 README translations: [Turkish](https://github.com/lepotane/VIctory-leonida/blob/main/docs/README.tr.md) - [Chinese](https://github.com/lepotane/VIctory-leonida/blob/main/docs/README.zh.md) - [Russian](https://github.com/lepotane/VIctory-leonida/blob/main/docs/README.ru.md).
+
+## Credits
+
+Code adapted into this fork came from `trustno1-coder/VIctory-NVIDIA`, `DoubleGhosty/cool_fox`, `ZigZagBoi1/ScarlettPort`, `Fayberr/Victory-United`, `Itsbatt-victory-unified`, `flamingo`, `brothernog-rota` and `mavis140-mavis-9070xt`; further projects were consulted for ideas only. The full per-commit records are in `LEGAL.md` section 7 and the summary is in the README Credits section.

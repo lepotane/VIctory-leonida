@@ -219,8 +219,33 @@ cargo xtask policy
 
 ---
 
+## 🙏 鸣谢
+
+本分支吸收了其他清理实现项目的代码与思路。凡适配代码，提交都保留 `Based-on:` 行，完整记录在 [LEGAL.md](../LEGAL.md) 第 7 节。以下只是简要汇总，并非对他人作品另行授权。
+
+**已适配到本分支的代码**
+
+- `trustno1-coder/VIctory-NVIDIA`（`git.gtahub.st` 镜像）- 计算管线等待上限、标量 min/max 比较、纹理空间与 arena 预算、瞬时 RT 别名、管线库批量写入。
+- `DoubleGhosty/cool_fox` - 图像查询范围、主机波次重新转换、渲染 port 6 与 7、回读缓冲池、小资源探测、渲染 port 5 常量缓冲读取。
+- `ZigZagBoi1/ScarlettPort` - BVH 输入跳过、写监视预留、退役/落位旁路、超过 32 KiB 的 mesh-pixel 链接。
+- `Fayberr/Victory-United` - 可选启用的纹理尺寸上限。
+- `Itsbatt-victory-unified` - port 7 日志工作的一部分。
+- `flamingo` - 管线库批量写入与非阻塞保存。
+- `brothernog-rota` - 基于代价的智能 ReBAR 窗口放置。
+- `mavis140-mavis-9070xt` - 显卡压力空闲门控。
+
+**仅作参考（参考思路，未复制代码）**
+
+`Marvisak/VIctory` · `maren-halv/VIctory-DXR` · `avatarmanz/VIctory-7900XTX` · `Belobug/VIctory-Belobug-AMD` · `realblastex/flamingo` · `LoverCatys/ruff-lab` · `uiliannn/VItoriaBr` · `codec-d/cool_fox` · `voidopcode/vilocity` · `crossducking/RAZDA4A-XEN` · `4lwayz/portwatch-vi`（提交渠道）· `proneonn-Vertex`（并行写监视询问曾在此尝试并回退；Zen 指令模拟此前已存在）。
+
+**未随仓库提供的运行时组件**
+
+NVIDIA Streamline / DLSS / 帧生成与 AMD FSR 3 文件由用户在运行时从自备目录加载，不在本仓库中。Microsoft D3D12 运行时同样按需另行获取。
+
+---
+
 ## 🧾 许可与来源
 
-GNU General Public License v3.0 或更高版本（[LICENSE](../LICENSE)）；更多信息见 [LEGAL.md](../LEGAL.md)。技术思路取自公开参考项目的源码；此处不维护逐项目或逐人员列表。署名记录保留在 `LEGAL.md` 与提交信息的 `Based-on:` 行中。
+GNU General Public License v3.0 或更高版本（[LICENSE](../LICENSE)）；更多信息见 [LEGAL.md](../LEGAL.md)。代码与思路背后的项目和人员已列于上方鸣谢一节；逐提交的完整记录保留在 `LEGAL.md` 与 `Based-on:` 行中。
 
 > 🚫 非官方粉丝作品。与主机厂商或标题发行方无关联。不托管、不链接、不分发受版权保护的文件。

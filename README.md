@@ -219,8 +219,33 @@ A new optimization becomes a default only when alternating A/B runs on the same 
 
 ---
 
+## 🙏 Credits
+
+Code and ideas from other clean-room projects reached this fork. Where code was adapted, the commit carries a `Based-on:` trail and [LEGAL.md](LEGAL.md) section 7 keeps the full record. This list is a short summary, not a licence grant over their work.
+
+**Code adapted into this fork**
+
+- `trustno1-coder/VIctory-NVIDIA` (mirrored at `git.gtahub.st`) - compute pipeline wait ceiling, scalar min/max comparison, texture-room and arena budgets, transient RT aliasing, pipeline library batching.
+- `DoubleGhosty/cool_fox` - image query extents, retranslate host wave, renderer ports 6 and 7, readback buffer pool, small-resource probes, renderer port 5 constant-buffer reads.
+- `ZigZagBoi1/ScarlettPort` - BVH input skip, write-watch reservation, retire/land asides, over-32 KiB mesh-pixel link.
+- `Fayberr/Victory-United` - opt-in texture size cap.
+- `Itsbatt-victory-unified` - part of the port 7 journal work.
+- `flamingo` - pipeline library batching and non-blocking saves.
+- `brothernog-rota` - cost-based smart ReBAR window placement.
+- `mavis140-mavis-9070xt` - card-pressure idle gate.
+
+**Reference only (ideas consulted, no code copied)**
+
+`Marvisak/VIctory` · `maren-halv/VIctory-DXR` · `avatarmanz/VIctory-7900XTX` · `Belobug/VIctory-Belobug-AMD` · `realblastex/flamingo` · `LoverCatys/ruff-lab` · `uiliannn/VItoriaBr` · `codec-d/cool_fox` · `voidopcode/vilocity` · `crossducking/RAZDA4A-XEN` · `4lwayz/portwatch-vi` (submission channel) · `proneonn-Vertex` (side-by-side write-watch askings were tried here and reverted; the Zen-op loader emulation was already present).
+
+**Runtime components not bundled**
+
+NVIDIA Streamline / DLSS / frame generation and AMD FSR 3 files are loaded at run time from a folder supplied by the user; they are not part of this repository. The Microsoft D3D12 runtime is obtained separately too, only when needed.
+
+---
+
 ## 🧾 License and sources
 
-GNU General Public License v3.0 or later ([LICENSE](LICENSE)); additional information in [LEGAL.md](LEGAL.md). Technical ideas were drawn from the sources of publicly available reference projects; no per-project or per-person list is maintained here. Credit records remain in `LEGAL.md` and in the `Based-on:` lines of commit messages.
+GNU General Public License v3.0 or later ([LICENSE](LICENSE)); additional information in [LEGAL.md](LEGAL.md). The projects and people behind the code and ideas are listed in the Credits section above; the full per-commit records stay in `LEGAL.md` and in the `Based-on:` lines of commit messages.
 
 > 🚫 Unofficial and fan-made. No affiliation with the console manufacturer or the title publisher. No copyrighted files are hosted, linked or distributed.

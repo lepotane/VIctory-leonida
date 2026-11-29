@@ -219,8 +219,33 @@ Yeni bir optimizasyon, aynı donanım ve aynı sahne penceresinde alternatif A/B
 
 ---
 
+## 🙏 Krediler
+
+Bu fork'a başka açık kaynaklı çalışmalardan kod ve fikirler girdi. Kod uyarlanan her commit bir `Based-on:` satırı taşır; tam kayıt [LEGAL.md](../LEGAL.md) bölüm 7'de durur. Aşağıdaki liste kısa bir özetidir, onların çalışmaları üzerine bir lisans vermez.
+
+**Bu fork'a uyarlanan kod**
+
+- `trustno1-coder/VIctory-NVIDIA` (`git.gtahub.st` aynası) - compute iş hattı bekleme tavanı, skaler min/max karşılaştırması, doku alanı ve arena bütçeleri, geçici RT örtüşmesi, iş hattı kütüphanesi toplu yazımı.
+- `DoubleGhosty/cool_fox` - görüntü sorgusu sınırları, host dalgası yeniden çevirisi, render port 6 ve 7, geri okuma tampon havuzu, küçük kaynak yoklamaları, render port 5 sabit tampon okumaları.
+- `ZigZagBoi1/ScarlettPort` - BVH girdi atlaması, yazma izleme rezervasyonu, emekli/yerleşen listeler için yardımcı iş parçacığı, 32 KiB üstü mesh-pixel bağlantısı.
+- `Fayberr/Victory-United` - opt-in doku boyutu sınırı.
+- `Itsbatt-victory-unified` - port 7 günlük çalışmasının bir bölümü.
+- `flamingo` - iş hattı kütüphanesi toplu yazımı ve engellemeyen kayıtlar.
+- `brothernog-rota` - maliyet tabanlı akıllı ReBAR pencere yerleşimi.
+- `mavis140-mavis-9070xt` - kart baskısı boşta bekleme kapısı.
+
+**Yalnızca referans (fikirler danışıldı, kod kopyalanmadı)**
+
+`Marvisak/VIctory` · `maren-halv/VIctory-DXR` · `avatarmanz/VIctory-7900XTX` · `Belobug/VIctory-Belobug-AMD` · `realblastex/flamingo` · `LoverCatys/ruff-lab` · `uiliannn/VItoriaBr` · `codec-d/cool_fox` · `voidopcode/vilocity` · `crossducking/RAZDA4A-XEN` · `4lwayz/portwatch-vi` (gönderim kanalı) · `proneonn-Vertex` (yan yana yazma izleme sorguları burada denendi ve geri alındı; Zen komut öykünmesi zaten vardı).
+
+**Pakete dahil olmayan çalışma zamanı bileşenleri**
+
+NVIDIA Streamline / DLSS / kare üretimi ve AMD FSR 3 dosyaları, kullanıcının sağladığı bir klasörden çalışma zamanında yüklenir; bu depoda değildir. Microsoft D3D12 çalışma zamanı da gerektiğinde ayrıca alınır.
+
+---
+
 ## 🧾 Lisans ve kaynaklar
 
-GNU General Public License v3.0 veya sonrası ([LICENSE](../LICENSE)); ek bilgi [LEGAL.md](../LEGAL.md). Teknik fikirler kamuya açık referans projelerinin kaynaklarından alınmıştır; tek tek proje veya kişi listesi tutulmaz. Kredi kayıtları `LEGAL.md` ve commit mesajlarındaki `Based-on:` satırlarındadır.
+GNU General Public License v3.0 veya sonrası ([LICENSE](../LICENSE)); ek bilgi [LEGAL.md](../LEGAL.md). Kodun ve fikirlerin arkasındaki projeler ve kişiler yukarıdaki Krediler bölümünde listelenir; commit başına tam kayıtlar `LEGAL.md` ve `Based-on:` satırlarındadır.
 
 > 🚫 Resmî olmayan, hayran yapımı. Konsol üreticisi veya başlık sahibiyle ilişki yoktur. Telifli dosya barındırılmaz, bağlanmaz ve dağıtılmaz.
