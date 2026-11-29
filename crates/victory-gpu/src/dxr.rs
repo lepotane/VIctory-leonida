@@ -7,12 +7,14 @@
 //! returns `None` before it touches the device, and the bridge entry points are
 //! no-ops.
 //!
-//! Three A/B isolation switches can disable one activation-time path each for
+//! Five A/B isolation switches can disable one activation-time path each for
 //! fault isolation, all likewise opt-in with the exact string `"1"` and OFF by
-//! default: `VICTORY_DXR_NO_CROSS_QUEUE` skips the compute fence path,
+//! default: `VICTORY_DXR_NO_HOST` skips host activation entirely,
+//! `VICTORY_DXR_NO_CROSS_QUEUE` skips the compute fence path,
 //! `VICTORY_DXR_NO_RTAS_SRV` restores the descriptor paths from before native
-//! acceleration structures, and `VICTORY_DXR_NO_EMPTY_TLAS` skips the one-time
-//! empty-structure build. None of them disables the direct-queue flow.
+//! acceleration structures, `VICTORY_DXR_NO_EMPTY_TLAS` skips the one-time
+//! empty-structure build, and `VICTORY_DXR_NO_TIER_QUERY` skips the log-only
+//! Tier 1.1 feature query. None of them disables the direct-queue flow.
 //!
 //! Thread isolation: prebuild queries, result/scratch allocation, arena reads
 //! and every `BuildRaytracingAccelerationStructure` call happen only on the
@@ -127,7 +129,8 @@ fn ab_switch_value(name: &str, value: Option<&OsStr>) -> bool {
         "VICTORY_DXR_NO_HOST"
         | "VICTORY_DXR_NO_CROSS_QUEUE"
         | "VICTORY_DXR_NO_RTAS_SRV"
-        | "VICTORY_DXR_NO_EMPTY_TLAS" => enabled_by(value),
+        | "VICTORY_DXR_NO_EMPTY_TLAS"
+        | "VICTORY_DXR_NO_TIER_QUERY" => enabled_by(value),
         _ => false,
     }
 }
@@ -146,6 +149,16 @@ fn ab_switch(name: &str) -> bool {
 pub(crate) fn no_host() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| ab_switch("VICTORY_DXR_NO_HOST"))
+}
+
+/// Skips the log-only `CheckFeatureSupport` ray-tracing Tier 1.1 query on both
+/// the host and the `DxrCore` path. The `ID3D12Device5` cast is still made, so
+/// the native build bridge behaves exactly as before; only the diagnostic
+/// feature query disappears. A/B switch for activation-time fault isolation;
+/// off by default.
+pub(crate) fn no_tier_query() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| ab_switch("VICTORY_DXR_NO_TIER_QUERY"))
 }
 
 /// Skips creating and using the compute-side cross-queue fence path. The
@@ -2124,10 +2137,16 @@ pub struct DxrCore {
 impl DxrCore {
     /// Returns `None` without any D3D12 call when the switch is off.
     pub fn new(device: &ID3D12Device) -> Option<Self> {
-        if !requested() || !tier_1_1(device) {
+        if !requested() {
             return None;
         }
-        // SAFETY-free: `cast` is a COM query; `tier_1_1` already confirmed it.
+        // VICTORY_DXR_NO_TIER_QUERY=1 skips only the diagnostic feature query;
+        // the device5 cast below stays in place either way.
+        if !no_tier_query() && !tier_1_1(device) {
+            return None;
+        }
+        // SAFETY-free: `cast` is a COM query; when tier checking is enabled,
+        // `tier_1_1` already confirmed it.
         let dev5 = device.cast::<ID3D12Device5>().ok()?;
         Some(Self {
             device: device.clone(),
@@ -4630,6 +4649,7 @@ mod tests {
             "VICTORY_DXR_NO_CROSS_QUEUE",
             "VICTORY_DXR_NO_RTAS_SRV",
             "VICTORY_DXR_NO_EMPTY_TLAS",
+            "VICTORY_DXR_NO_TIER_QUERY",
         ] {
             assert!(ab_switch_value(name, Some(OsStr::new("1"))), "{name}");
             for off in [
@@ -4656,6 +4676,7 @@ mod tests {
         assert!(!no_cross_queue(), "cross-queue path is on by default");
         assert!(!no_rtas_srv(), "RTAS descriptor paths are on by default");
         assert!(!no_host(), "host activation is on by default");
+        assert!(!no_tier_query(), "tier query is on by default");
         assert!(!no_empty_tlas(), "empty TLAS build is on by default");
         assert!(!enabled(), "no device is queried when the switch is off");
         assert!(tlas_srv(0x1000).is_none());
