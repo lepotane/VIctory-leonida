@@ -7,9 +7,9 @@
 //! returns `None` before it touches the device, and the bridge entry points are
 //! no-ops.
 //!
-//! Seven A/B isolation switches can disable one activation-time path each for
-//! fault isolation, all likewise opt-in with the exact string `"1"` and OFF by
-//! default: `VICTORY_DXR_NO_HOST` skips host activation entirely,
+//! A/B isolation switches can disable one path each for fault isolation, all
+//! likewise opt-in with the exact string `"1"` and OFF by default:
+//! `VICTORY_DXR_NO_HOST` skips host activation entirely,
 //! `VICTORY_DXR_NO_CROSS_QUEUE` skips the compute fence path,
 //! `VICTORY_DXR_NO_RTAS_SRV` restores the descriptor paths from before native
 //! acceleration structures, `VICTORY_DXR_NO_EMPTY_TLAS` skips the one-time
@@ -17,6 +17,8 @@
 //! Tier 1.1 feature query. `VICTORY_DXR_NO_CORE` goes further and skips the
 //! `ID3D12Device5` cast and all runtime state setup: host creation and the
 //! shader-side `VICTORY_DXR` request stay unchanged, but no DXR state is made.
+//! `VICTORY_DXR_NO_SLAB` bypasses slab allocation for every bottom-level build
+//! and forces the per-structure committed-result fallback path instead.
 //! `VICTORY_DXR_NO_CLAIM` is retained as an inert compatibility switch: the
 //! submission-thread claim it used to skip has been removed permanently, so
 //! setting it changes nothing. None of the switches disables the host's
@@ -143,6 +145,7 @@ fn ab_switch_value(name: &str, value: Option<&OsStr>) -> bool {
         | "VICTORY_DXR_NO_EMPTY_TLAS"
         | "VICTORY_DXR_NO_TIER_QUERY"
         | "VICTORY_DXR_NO_CORE"
+        | "VICTORY_DXR_NO_SLAB"
         | "VICTORY_DXR_NO_CLAIM" => enabled_by(value),
         _ => false,
     }
@@ -203,6 +206,15 @@ pub(crate) fn no_rtas_srv() -> bool {
 fn no_empty_tlas() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| ab_switch("VICTORY_DXR_NO_EMPTY_TLAS"))
+}
+
+/// Skips slab allocation in [`replay_blas`] and forces every bottom-level
+/// build through the per-structure committed-result fallback: a dedicated
+/// result resource plus its own scratch, registered with no slab slice. This
+/// is an A/B probe of the slab/retirement lifecycle, off by default.
+pub(crate) fn no_slab() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| ab_switch("VICTORY_DXR_NO_SLAB"))
 }
 
 /// Default number of consecutive in-place refits before a clean rebuild.
@@ -3793,7 +3805,13 @@ fn replay_blas(
     }
     let info = state.core.as_ref().unwrap().prebuild(&inputs)?;
     let need = align_as(info.ResultDataMaxSizeInBytes);
-    let allocated = state.slabs.alloc(&device, SlabTier::TransientDynamicTlas, need);
+    // A/B probe: skip slab allocation entirely and take the committed-result
+    // fallback below, which owns one result resource per structure.
+    let allocated = if no_slab() {
+        None
+    } else {
+        state.slabs.alloc(&device, SlabTier::TransientDynamicTlas, need)
+    };
     let (result, slice, dest_va) = match allocated {
         Some(allocated) => allocated,
         None => {
@@ -4763,6 +4781,7 @@ mod tests {
             "VICTORY_DXR_NO_EMPTY_TLAS",
             "VICTORY_DXR_NO_TIER_QUERY",
             "VICTORY_DXR_NO_CORE",
+            "VICTORY_DXR_NO_SLAB",
             "VICTORY_DXR_NO_CLAIM",
         ] {
             assert!(ab_switch_value(name, Some(OsStr::new("1"))), "{name}");
@@ -4792,6 +4811,7 @@ mod tests {
         assert!(!no_host(), "host activation is on by default");
         assert!(!no_tier_query(), "tier query is on by default");
         assert!(!no_core(), "DXR core creation is on by default");
+        assert!(!no_slab(), "slab allocation is on by default");
         // The old claim switch is inert: the default is "no claim", with or
         // without VICTORY_DXR_NO_CLAIM set.
         assert!(bind_submission_thread());
