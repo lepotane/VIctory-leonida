@@ -1,68 +1,70 @@
-# Anahtarlar ve varsayılan felsefesi
+# Switches and default policy
 
-## İlke
+## Principle
 
-Bu projede "varsayılan" kelimesi kanıtlı güvenlik anlamına gelir. Bir optimizasyon yalnızca şu koşulların tamamı karşılanırsa varsayılana alınır:
+In this project "default" means proven safety. An optimization becomes a default only when all of the following hold:
 
-1. Aynı donanımda, aynı görev penceresinde, alternatif A/B koşuları yapılmış;
-2. Medyan FPS ve medyan frame time'da tutarlı iyileşme görülmüş;
-3. p99 ve %1 low kötüleşmemiş veya iyileşme net biçimde üstün olmuş;
-4. `translate --validate` sayaçlarında regresyon yok;
-5. Hata sayacı (`0x887A0006`, `DEVICE_REMOVED`, `panic`, `first-chance`, `ERROR`) sıfır;
-6. 8 GB VRAM / AMD gibi farklı sınıflarda doğrulama yapılmış ya da değişiklik o sınıflara özel olarak sınırlandırılmış.
+1. Alternating A/B runs were made on the same hardware and in the same task window;
+2. Median FPS and median frame time improved consistently;
+3. p99 and 1% low did not worsen, or the improvement clearly dominated;
+4. `translate --validate` counters showed no regression;
+5. Error counters (`0x887A0006`, `DEVICE_REMOVED`, `panic`, `first-chance`, `ERROR`) were zero;
+6. It was validated on a different class (8 GB VRAM, AMD), or explicitly scoped to that class.
 
-Bu koşullardan biri eksikse anahtar `VICTORY_*` olarak kalır ve varsayılan kapalı / mevcut davranışta bırakılır. Donanım sınıfı algılanamadığında en muhafazakâr yol seçilir. Kullanıcı bir anahtarı elle açarsa mevcut değeri korunur; raporlanan karar yalnızca varsayılan içindir.
+If any condition is missing, the change stays behind a `VICTORY_*` switch with the old behaviour as default. When the hardware class cannot be identified, the conservative path is chosen. If a user sets a switch manually, that value is respected; the decisions below concern defaults only.
 
-## Donanım algılama
+## Hardware detection
 
-| Mekanizma | Yer | Etkisi |
+| Mechanism | Location | Effect |
 |---|---|---|
-| AVX2 tespiti | `apps/victory/src/run.rs` | CPU yolu ve güvenlik kontrolü |
-| Adaptör adı / VRAM sınıfı | `victory-hle::streamline`, `victory-gpu` | Upscaler/frame generation önerisi, bütçe kararı |
-| Wave genişliği | `VICTORY_HOST_WAVE` (32/64) | Compute lowering; RDNA için ayrı `VICTORY_HOST_RDNA` |
-| Doku üst sınırı | `VICTORY_TEXTURE_MAX_SIZE` | Düşük VRAM profilleri için opt-in |
-| Bütçe basıncı | `VICTORY_ARENA_LINE`, `VICTORY_ARENA_BUDGET`, `VICTORY_PRESSURE_CARD_PERCENT` | Yeni portlar opt-in, varsayılan davranış korunur |
+| AVX2 detection | `apps/victory/src/run.rs` | CPU path and safety check |
+| Adapter name / VRAM class | `victory-hle::streamline`, `victory-gpu` | Upscaler/frame-generation advice, budget decisions |
+| Wave width | `VICTORY_HOST_WAVE` (32/64) | Compute lowering; RDNA also uses `VICTORY_HOST_RDNA` |
+| Texture size cap | `VICTORY_TEXTURE_MAX_SIZE` | Opt-in for low-VRAM profiles |
+| Budget pressure | `VICTORY_ARENA_LINE`, `VICTORY_ARENA_BUDGET`, `VICTORY_PRESSURE_CARD_PERCENT` | New ports are opt-in; default behaviour unchanged |
 
-Donanım tespiti tek başına varsayılan değiştirmez. Örneğin düşük VRAM sınıfı için önerilen `cap=2048` ayarı Dalga 8'de `11.4 → 12.9 FPS` iyileştirme göstermesine rağmen eşzamanlı VRAM tepe ölçülemediği için opt-in kalmıştır.
+Detection alone never changes a default. For example, the low-VRAM suggestion `cap=2048` improved `11.4 → 12.9 FPS` in Wave 8, but because instantaneous VRAM peak was not measured, it stayed opt-in.
 
-## Anahtar tablosu
+## Switch table
 
-| Anahtar | Varsayılan | Karar / kanıt |
+| Switch | Default | Decision / evidence |
 |---|---|---|
-| `VICTORY_DXR` | **kapalı** | Varsayılan açık yol `57.2 sn` / `56.7 sn` içinde `0x887A0006` verdi → **NO-GO** |
-| `VICTORY_DXR_NO_SLAB` | kapalı | `NO_SLAB` ile 211.9 sn temiz koşu oldu; 11S.5'te 3/3 koşu tekrar düştü → geçici çözüm, varsayılan değil |
-| `VICTORY_TEXTURE_MAX_SIZE` | kapalı | Dalga 8: `11.4 → 12.9 FPS`, `88.7 → 77.5 ms`; VRAM tasarrufu doğrudan kanıtlanmadı → opt-in |
-| `VICTORY_BVH_INPUT_SKIP` | kapalı | `14.6 → 14.9 FPS` (gürültü); yukarı akışın iddia ettiği kazanım tekrarlanmadı |
-| `VICTORY_ASK_RESERVATION` | kapalı | `14.1 → 14.2 FPS` (gürültü) |
-| `VICTORY_BURY_ASIDE` | kapalı | `11.4 / 11.8 → 19.4 FPS` tutarlı kazanım; tam DXR matrisi yapılmadı → opt-in |
-| `VICTORY_LAND_ASIDE` | kapalı | `15.3 → 16.0 FPS`, `65.2 → 62.6 ms`; gürültü seviyesinde → opt-in |
-| `VICTORY_PORT_GUARD` | kapalı | Tek başına `12.3 FPS` (18.2 tabana karşı) → **NO-GO**, kod korundu |
-| `VICTORY_PORT_JOURNAL` | kapalı | Tek başına `13.0 FPS` → **NO-GO**, kod korundu |
-| `VICTORY_WATCH_APART` | **yok** | `1.0 FPS / 1024.1 ms` → temiz revert, switch kaldırıldı |
-| `VICTORY_PORT_CONSTANTS` | kapalı | D koşusunda `12.7 FPS`; 8 GB kart riski nedeniyle genel varsayılan kapalı |
-| `VICTORY_LIBRARY_BATCH` | açık | İzolasyonda `14.9 vs 14.8 FPS`, p99 `276 vs 341 ms` → korundu |
-| `VICTORY_LIBRARY_STORE_LATER` | **kapalı** | p99 iyileşti (`209 ms`) ama medyan `14.8 → 13.7 FPS` → opt-in |
-| `VICTORY_LIBRARY_SAVE_S` | `20 sn` | `=adaptive` medyanı `14.8 → 13.6 FPS` düşürdü → opt-in |
-| `VICTORY_LIBRARY_KEEP_MB` | açık | Yalnızca koşu sonunda çalışır, medyan etkisi yok |
-| `VICTORY_TEXTURE_ROOM_EXACT` | kapalı | Varsayılan açık denemesi medyanı düşürdü; eski blok sayımı geri getirildi → opt-in |
-| `VICTORY_ARENA_LINE` | kapalı | Yeni port, medyan kanıtı yok → opt-in |
-| `VICTORY_ARENA_BUDGET` | kapalı | Yeni port, medyan kanıtı yok → opt-in |
-| `VICTORY_PRESSURE_CARD_PERCENT` | kapalı | 13B.2 koşusunda p99 `266 ms`, medyan `12.9 FPS` → opt-in |
-| `VICTORY_READBACK_POOL` | kapalı | Son iki GPU commit'inden biri; henüz canlı A/B kanıtı yok → opt-in |
-| `VICTORY_SUBMIT_CORE` | açık (pinleme) | Tüm temiz koşularda fiziksel çekirdek pinlemesi logda doğrulandı |
-| `VICTORY_HOST_WAVE` | profil ayarı | W32/W64 validate kapıları her turda çalıştırıldı; 2 TGSM bilinen açık |
-| `VICTORY_AMBIENT_FLOOR` | `0.42` (profil) | Koyu sahne hafifletmesi; sorun tam çözülmedi → [KNOWN-LIMITS.md](KNOWN-LIMITS.md) |
+| `VICTORY_DXR` | **off** | Default path hit `0x887A0006` at `57.2 s` / `56.7 s` → **NO-GO** |
+| `VICTORY_DXR_NO_SLAB` | off | One clean 211.9 s run with `NO_SLAB`; 11S.5 reproduced the failure in 3/3 runs → workaround, not a default |
+| `VICTORY_TEXTURE_MAX_SIZE` | off | Wave 8: `11.4 → 12.9 FPS`, `88.7 → 77.5 ms`; VRAM saving not directly proven → opt-in |
+| `VICTORY_BVH_INPUT_SKIP` | off | `14.6 → 14.9 FPS` (noise); the larger upstream claim did not reproduce |
+| `VICTORY_ASK_RESERVATION` | off | `14.1 → 14.2 FPS` (noise) |
+| `VICTORY_BURY_ASIDE` | off | `11.4 / 11.8 → 19.4 FPS` consistent gain; full DXR matrix not run → opt-in |
+| `VICTORY_LAND_ASIDE` | off | `15.3 → 16.0 FPS`, `65.2 → 62.6 ms`; noise level → opt-in |
+| `VICTORY_PORT_GUARD` | off | Alone `12.3 FPS` (vs 18.2 baseline) → **NO-GO**, code kept |
+| `VICTORY_PORT_JOURNAL` | off | Alone `13.0 FPS` → **NO-GO**, code kept |
+| `VICTORY_WATCH_APART` | **absent** | `1.0 FPS / 1024.1 ms` → clean revert, switch removed |
+| `VICTORY_PORT_CONSTANTS` | off | D run `12.7 FPS`; 8 GB risk → general default off |
+| `VICTORY_LIBRARY_BATCH` | on | Isolation `14.9 vs 14.8 FPS`, p99 `276 vs 341 ms` → kept |
+| `VICTORY_LIBRARY_STORE_LATER` | **off** | p99 improved (`209 ms`) but median `14.8 → 13.7 FPS` → opt-in |
+| `VICTORY_LIBRARY_SAVE_S` | `20 s` | `=adaptive` dropped median `14.8 → 13.6 FPS` → opt-in |
+| `VICTORY_LIBRARY_KEEP_MB` | on | Runs only at the end, no median effect |
+| `VICTORY_TEXTURE_ROOM_EXACT` | off | Enabling it by default lowered the median; old block counting restored → opt-in |
+| `VICTORY_ARENA_LINE` | off | New port, no median evidence → opt-in |
+| `VICTORY_ARENA_BUDGET` | off | New port, no median evidence → opt-in |
+| `VICTORY_PRESSURE_CARD_PERCENT` | off | 13B.2 run p99 `266 ms`, median `12.9 FPS` → opt-in |
+| `VICTORY_READBACK_POOL` | off | One of the last two GPU commits; no live A/B evidence yet → opt-in |
+| `VICTORY_SUBMIT_CORE` | on (pinning) | Physical-core pinning confirmed in every clean run |
+| `VICTORY_HOST_WAVE` | profile setting | W32/W64 validate gates run every round; 2 known TGSM limits |
+| `VICTORY_AMBIENT_FLOOR` | `0.42` (profile) | Partial dark-scene mitigation; issue remains → [KNOWN-LIMITS.md](KNOWN-LIMITS.md) |
 
-`VICTORY_TEXTURE_ROOM_EXACT`, `VICTORY_ARENA_LINE`, `VICTORY_ARENA_BUDGET`, `VICTORY_PRESSURE_CARD_PERCENT`, `VICTORY_BURY_ASIDE` ve `VICTORY_LAND_ASIDE` için karar gerekçesi aynıdır: birim testleri ve kapılar temiz olsa bile median kanıtı yoksa varsayılan değişmez.
+`VICTORY_TEXTURE_ROOM_EXACT`, `VICTORY_ARENA_LINE`, `VICTORY_ARENA_BUDGET`, `VICTORY_PRESSURE_CARD_PERCENT`, `VICTORY_BURY_ASIDE` and `VICTORY_LAND_ASIDE` share the same rationale: unit tests and gates are clean, but without median evidence the default does not change.
 
-## Varsayılan değişikliklerin maliyeti
+## The cost of changing a default
 
-Dalga 13A.4 library portunun p99'u `392.2 → 130.7 ms` iyileştirdiği, buna karşılık medyan FPS'i düşürdüğü kaydedildi. 13B'de `STORE_LATER` ve adaptif `SAVE_S` bu nedenle varsayılandan çıkarıldı; `BATCH` ve `KEEP_MB` korundu. Bu örnek, "tek bir metriğin iyileşmesi varsayılan açmak için yeterli değildir" kuralının somut sonucudur.
+The Wave 13A.4 library port improved p99 from `392.2 → 130.7 ms` but lowered median FPS. In Wave 13B, `STORE_LATER` and adaptive `SAVE_S` were removed from defaults for that reason; `BATCH` and `KEEP_MB` stayed. This is the concrete result of the rule: improving one metric is not enough to enable something by default.
 
-## Yeni bir anahtar eklerken
+## Adding a new switch
 
-1. Değişiklik atomik bir commit olsun ve `Based-on:` atfı varsa `LEGAL.md` güncellensin.
-2. Tüm kapılar çalıştırılsın; `translate` sayaçları korunsun.
-3. A/B koşuları aynı görev penceresinde, en az 120 sn, alternatif sırayla yapılsın.
-4. Medyan, %1 low, p99 ve hata sayıları rapora yazılsın.
-5. Kanıt yoksa anahtar varsayılan kapalı bırakılsın ve gerekçesi bu belgeye eklensin.
+1. Keep the change in an atomic commit; if there is a `Based-on:` credit, update `LEGAL.md`.
+2. Run all gates; preserve the `translate` counters.
+3. Run A/B games in the same task window, at least 120 s, in alternating order.
+4. Record median, 1% low, p99 and error counts in the report.
+5. Without evidence, keep the switch off by default and record the rationale here.
+
+README translations: [Türkçe](README.tr.md) · [中文](README.zh.md) · [Русский](README.ru.md).

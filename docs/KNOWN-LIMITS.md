@@ -1,55 +1,57 @@
-# Bilinen sınırlar ve NO-GO kararları
+# Known limits and NO-GO decisions
 
-Bu belge, ölçülmüş veya kaydedilmiş eksiklikleri abartmadan listeler. "NO-GO", ilgili özelliğin varsayılan olarak açılmadığı ve mevcut kanıtla açılmasının güvenli olmadığı anlamına gelir. Kaynak: dalga raporları ve kapı logları.
+This document lists measured or recorded shortcomings without exaggeration. "NO-GO" means the feature is not enabled by default and current evidence does not make it safe to enable. Sources: wave reports and gate logs.
 
-## 1. Varsayılan DXR — NO-GO
+## 1. Default DXR — NO-GO
 
-| Oturum | Sonuç |
+| Session | Result |
 |---|---|
-| Dalga 10, `VICTORY_DXR=1` | `57.2 sn` içinde `host GPU device removed`, `0x887A0006=1`, `ERROR=1` → ≥120 sn kapısı geçilemedi |
-| Dalga 10, `DXR + NO_SLAB` | `211.9 sn` kesintisiz, `19.4 FPS / 53.1 ms`, `p99 178.4 ms`, hata 0 |
-| Dalga 11S.5, `LAND_ASIDE + NO_SLAB` | `59.3 sn` içinde aynı hata; üç koşuda da ~`57 sn` imzası tekrarlandı |
-| Dalga 12, `DXR + NO_SLAB` | `56.7 sn` içinde `0x887A0006=1`, breadcrumb `0x887A0004` |
-| Dalga 11S.2b / 11S.3 / 11S.4 | Portlu ve portlu olmayan ikililer aynı hata sınıfını verdi → hata portlara atfedilemez |
+| Wave 10, `VICTORY_DXR=1` | `host GPU device removed` within `57.2 s`, `0x887A0006=1`, `ERROR=1` → the ≥120 s gate failed |
+| Wave 10, `DXR + NO_SLAB` | `211.9 s` uninterrupted, `19.4 FPS / 53.1 ms`, `p99 178.4 ms`, 0 errors |
+| Wave 11S.5, `LAND_ASIDE + NO_SLAB` | Same failure at `59.3 s`; the ~`57 s` signature repeated in three runs |
+| Wave 12, `DXR + NO_SLAB` | `0x887A0006=1` at `56.7 s`, breadcrumb `0x887A0004` |
+| Waves 11S.2b / 11S.3 / 11S.4 | Ported and unported binaries produced the same error class → not attributable to those ports |
 
-`NO_SLAB` bazı oturumlarda uzun koşuyu stabilize etti; 11S.5'te bunun tekrarlanmaması hatanın senaryo/slab yaşam döngüsüne bağlı olduğunu gösterir. Kök neden kesinleşmeden ve tam anahtar matrisi koşulmadan varsayılan DXR açılmayacak. `NO_SLAB` da varsayılan değildir.
+`NO_SLAB` stabilized a long run in some sessions; its failure to do so in 11S.5 shows the issue is scenario/slab-lifecycle dependent. Until the root cause is established and the full switch matrix has been run, default DXR stays off. `NO_SLAB` is not a default either.
 
-## 2. Shader doğrulama sayaçları
+## 2. Shader validation counters
 
-- Bağımsız `translate --validate` çıktısı **MS `8694/8765`** olarak kalır. 71 aşırı boyutlu mesh shader tek başına 32768 bayt sınırını aşar.
-- Bu 71 program `translate --linked <eşleşen pixel shader> --validate` ile **71/71** geçerlidir (`0 unmatched inputs`, 28672/21504/20480 bayt).
-- W64 CS `2761/2763`: 2 programda TGSM `32772 > 32768`. Bu bilinen açıktır, regresyon değildir.
-- Sayaçları keyfi eşleştirmeyle `8765/8765` yapmak spekülatif olacağından yapılmamıştır.
+- Standalone `translate --validate` output stays at **MS `8694/8765`**. 71 oversized mesh shaders exceed the 32768-byte limit on their own.
+- Those 71 programs pass `translate --linked <matched pixel shader> --validate` with **71/71** valid (`0 unmatched inputs`, 28672/21504/20480 bytes).
+- W64 CS is `2761/2763`: 2 programs exceed TGSM `32772 > 32768`. This is a known open item, not a regression.
+- Changing the counters with arbitrary pairings would be speculative and was not done.
 
-## 3. Görsel ve sahne eksiklikleri
+## 3. Visual and scene gaps
 
-- **Koyu / az aydınlatmalı sahneler:** Gece sürüşü, loş iç mekânlar ve karanlık koridorlar gölgeleri ezebilir; yüz ve geometri siluetleri kaybolabilir. `VICTORY_AMBIENT_FLOOR=0.42`, `VICTORY_SHADOW_LIFT=0.20` ve ortam geçişleri kısmi hafifletme sağlar; tonemapping/oto-pozlama eğrisi ve luminance-aware SSAO tabanı hâlâ açık araştırma konusudur.
-- **Uzak titreme ve doku akışı:** Hızlı kamera hareketlerinde uzun mesafeli yaprak/yapı titremesi ve kısa doku gelme gecikmesi görülebilir.
-- **Görsel kanıtın sınırı:** Dalga 12'de üç 1920×1080 ekran görüntüsü elle incelendi; tek karelik flicker statik karelerle kesin kanıtlanamaz. Motor içi `VICTORY_CAPTURE` yalnızca `diagnostics` feature ile çalışır, temiz release build'inde kullanılamadı.
+- **Dark / low-light scenes:** night driving, dim interiors and dark corridors can still crush shadows and hide faces and geometry silhouettes. `VICTORY_AMBIENT_FLOOR=0.42`, `VICTORY_SHADOW_LIFT=0.20` and ambient passes give partial relief; tonemapping/auto-exposure curves and luminance-aware SSAO floors remain open research.
+- **Distant shimmer and texture streaming:** foliage/building shimmer and brief texture lag on fast camera pans can occur.
+- **Evidence limit:** three 1920×1080 screenshots were inspected manually in Wave 12; single-frame flicker cannot be proven from static frames. In-engine `VICTORY_CAPTURE` requires the `diagnostics` feature and was unavailable in the clean release build.
 
-## 4. Performans ve bellek
+## 4. Performance and memory
 
-- **Yükleme spike'ları:** p99 frame time yükleme anlarına duyarlıdır. Dalga 12 soak `745.8 ms`, 13B temel koşusu `1316.0 ms`, Dalga 6 `6658.6 ms` kaydedildi. Medyan FPS bunlardan etkilenmez, ancak akıcılık algısını bozar.
-- **Sahne penceresi farkı:** 13A `18.2 FPS` değeri 13B'de tekrarlanmadı (`13.0 FPS` düzeltilmiş temel). Fark sahne/önbellek/termal penceresine atfedildi; iyileştirme iddiası yok.
-- **VRAM ölçümü:** Büyük MB değerleri kümülatif yükleme sayacıdır, anlık doluluk değildir. Anlık tepe için güvenilir kayıt: `15280 MB` / `15339 MB` bütçe (16 GB kart). Doku üst sınırının VRAM tasarrufu doğrudan kanıtlanamadı.
-- **RAM:** 64 GB sistem RAM'i önerilir. Dalga 12'de working-set `32.64 GB`, commit `41.46 GB` tepe; sızma işareti yok.
-- **CPU sınırı:** Gönderim hazırlama ve kopyalar çoğu oturumda darboğazdır; `victory-submit` fiziksel çekirdek pinlemesi korunur, yeni helper thread'ler varsayılan olarak eklenmez.
+- **Loading spikes:** p99 frame time is sensitive to loading moments. Wave 12 soak recorded `745.8 ms`, Wave 13B baseline `1316.0 ms`, Wave 6 `6658.6 ms`. Median FPS is unaffected, but fluidity suffers.
+- **Scene-window differences:** Wave 13A's `18.2 FPS` did not repeat in Wave 13B (`13.0 FPS` corrected baseline). This is attributed to scene/cache/thermal windows; no improvement is claimed.
+- **VRAM measurement:** large MB values are cumulative upload counters, not instantaneous usage. The reliable instantaneous peak is `15280 MB` against a `15339 MB` budget on the 16 GB card. The VRAM saving from the texture cap was not directly proven.
+- **RAM:** 64 GB system RAM is recommended. Wave 12 recorded a `32.64 GB` working-set peak and `41.46 GB` commit; no leak sign.
+- **CPU bound:** submission preparation and copies dominate most sessions; `victory-submit` stays pinned to a physical core, and no new helper threads were added by default.
 
-## 5. Donanım kapsamı
+## 5. Hardware coverage
 
-- 8 GB VRAM ve AMD tarafı bu oturumda kapsamlı A/B ile doğrulanmadı. `VICTORY_TEXTURE_MAX_SIZE`, `VICTORY_PORT_CONSTANTS`, `VICTORY_LIBRARY_*` ve diğer bellek anahtarları bu yüzden varsayılan kapalı veya mevcut değerinde.
-- Wave64 `CS 2761/2763` açığı 32-lane decal collector ile ilgilidir; ilgili port iki kez revert edilmiştir.
-- Farklı GPU'larda (ör. RTX 20/30 serisi, RDNA) AH/DLSS/FSR yolları bu SDR test ortamında etkin olmadığı için ölçülememiştir; eksiklik "lisans" veya "ilgi yok" gerekçesiyle değil, kanıt eksikliğiyle kaydedilmiştir.
+- 8 GB VRAM and AMD were not broadly A/B validated in this session. `VICTORY_TEXTURE_MAX_SIZE`, `VICTORY_PORT_CONSTANTS`, `VICTORY_LIBRARY_*` and other memory switches therefore stay off or at their existing values.
+- The Wave64 `CS 2761/2763` gap concerns a 32-lane decal collector; related ports were reverted twice.
+- Upscaler/frame-generation paths for other GPUs (e.g. RTX 20/30 series, RDNA) were inactive in this SDR environment and could not be measured. This is recorded as lack of evidence, not as a licensing or interest reason.
 
-## 6. Kararlılık ve araç zinciri
+## 6. Stability and tooling
 
-- İlk açılışta çerçeve üretimi bazen D3D12 başlatılmadan önce erken çıkabilir; yeniden çalıştırmak normalde sorunsuzdur.
-- `clippy --workspace --all-targets` çıkış kodu 0 olsa da **71 taban uyarı** vardır (dead-code, `dropping_copy_types`, `manual_is_multiple_of`). Yeni uyarı eklenmemiştir; ayrı bir temizlik turu gerekir.
-- `watch.rs` içindeki iki zamanlamaya duyarlı test yük altında geçici olarak takılabilir; 13B'de üçüncü tam koşuda `492/0` alındı ve ilgili dosyaya o turda dokunulmadı.
-- PowerShell 5.1'de büyük/küçük harfe duyarsız `-match`, `VICTORY_*` içindeki `I` harfini yakalayamadığı için Dalga 13A'nın ilk dört koşusunda anahtarlar uygulanmamıştı; harness `-cmatch` ile düzeltildi ve koşular baştan yapıldı. Benzer tuzak `w6-live-test.ps1` içinde de mevcuttur.
-- `Select-String -InputObject` dizi üzerinde satır saymadığı için eski harness'te `ERROR=0` yanıltıcı olabiliyordu; yeni harness satır bazlı sayım kullanır.
+- The first launch can occasionally exit before D3D12 initialization; relaunching normally succeeds.
+- `clippy --workspace --all-targets` exits 0 but reports **71 baseline warnings** (dead-code, `dropping_copy_types`, `manual_is_multiple_of`). No new warnings were added; a separate cleanup round is needed.
+- Two timing-sensitive `watch.rs` tests can stall under parallel load; Wave 13B obtained `492/0` on the third full run and did not touch that file.
+- PowerShell 5.1 case-insensitive `-match` could not catch the `I` in `VICTORY_*`, so the first four Wave 13A runs did not apply the switches; the harness was fixed to `-cmatch` and the runs repeated. A similar trap remains in `w6-live-test.ps1`.
+- `Select-String -InputObject` does not count lines in an array, so older harnesses could report a misleading `ERROR=0`; the new harness counts line by line.
 
-## 7. Kapsam dışı
+## 7. Out of scope
 
-- Bu depoda başlatıcı, indirilebilir paket, yürütülebilir dosya veya telifli varlık yoktur. Kullanıcı kendi dosyalarını ve çalışma ortamını kendisi sağlar.
-- Yalnızca kaynak kod ve dokümantasyondur; yayın etiketi bir kaynak anlık görüntüsüdür, ikili dağıtımı değildir.
+- No launcher, downloadable package, executable or proprietary asset exists in this repository. The user supplies their own files and working environment.
+- This is source code and documentation only; a release tag is a source snapshot, not a binary distribution.
+
+README translations: [Türkçe](README.tr.md) · [中文](README.zh.md) · [Русский](README.ru.md).
