@@ -31,7 +31,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, c_void};
 use std::mem::{ManuallyDrop, offset_of, size_of};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::ThreadId;
 
@@ -2775,6 +2775,123 @@ fn trace_blas(
     );
 }
 
+/// One-shot diagnostics gate: `VICTORY_RT_TRACE=1` already implies it, and
+/// `VICTORY_DXR_INFOQUEUE=1` enables it on its own. Cached, so a default run
+/// never casts for `ID3D12InfoQueue` or calls COM on this path.
+fn infoqueue_probe() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        rt_trace() || enabled_by(std::env::var_os("VICTORY_DXR_INFOQUEUE").as_deref())
+    })
+}
+
+/// 0 = untouched, 1 = before the first BLAS build, 2 = after it, 3 = at Close.
+static PROBE_PHASE: AtomicU8 = AtomicU8::new(0);
+
+fn probe_hr(result: &windows::core::Result<()>) -> String {
+    match result {
+        Ok(()) => "S_OK".to_owned(),
+        Err(e) => format!("{:#010x} ({})", e.code().0 as u32, e.message()),
+    }
+}
+
+/// Logs the exact device-removed reason around the first native bottom-level
+/// build and drains the first eight D3D12 validation messages the debug layer
+/// stored up to that point. The InfoQueue cast fails when the device was not
+/// created with the debug layer; that is reported instead of being silent.
+fn probe_first_build(device: &ID3D12Device, after: bool) {
+    if !infoqueue_probe() {
+        return;
+    }
+    if !after {
+        if PROBE_PHASE
+            .compare_exchange(0, 1, Relaxed, Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        tracing::warn!(
+            target: "victory_gpu::dxr",
+            device_removed = %probe_hr(&unsafe { device.GetDeviceRemovedReason() }),
+            "dxr: device-removed reason before first BLAS build"
+        );
+        return;
+    }
+    if PROBE_PHASE.swap(2, Relaxed) != 1 {
+        return;
+    }
+    tracing::warn!(
+        target: "victory_gpu::dxr",
+        device_removed = %probe_hr(&unsafe { device.GetDeviceRemovedReason() }),
+        "dxr: device-removed reason after first BLAS build"
+    );
+    let Ok(queue) = device.cast::<ID3D12InfoQueue>() else {
+        tracing::warn!(
+            target: "victory_gpu::dxr",
+            "dxr: InfoQueue unavailable after first BLAS build"
+        );
+        return;
+    };
+    let count = unsafe { queue.GetNumStoredMessagesAllowedByRetrievalFilter() };
+    tracing::warn!(
+        target: "victory_gpu::dxr",
+        count,
+        "dxr: InfoQueue stored messages after first BLAS build"
+    );
+    for index in 0..count.min(8) {
+        let mut bytes = 0usize;
+        if unsafe { queue.GetMessage(index, None, &mut bytes) }.is_err() || bytes == 0 {
+            continue;
+        }
+        // Word alignment satisfies `D3D12_MESSAGE`; round the byte size up.
+        let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>()).max(1)];
+        if unsafe { queue.GetMessage(index, Some(storage.as_mut_ptr().cast()), &mut bytes) }
+            .is_err()
+        {
+            continue;
+        }
+        // SAFETY: `GetMessage` wrote one `D3D12_MESSAGE` into `storage`, whose
+        // alignment and rounded-up size are sufficient for that structure.
+        let message = unsafe { &*storage.as_ptr().cast::<D3D12_MESSAGE>() };
+        // SAFETY: the queue owns the description until `ClearStoredMessages`;
+        // it is copied into an owned string before the queue is cleared.
+        let description = if message.pDescription.is_null() {
+            String::new()
+        } else {
+            let raw = unsafe {
+                std::slice::from_raw_parts(
+                    message.pDescription.cast::<u8>(),
+                    message.DescriptionByteLength,
+                )
+            };
+            std::str::from_utf8(raw.trim_ascii_end())
+                .unwrap_or("<non-utf8 description>")
+                .to_owned()
+        };
+        let category = message.Category.0;
+        let severity = message.Severity.0;
+        let id = message.ID.0;
+        if severity <= D3D12_MESSAGE_SEVERITY_ERROR.0 {
+            tracing::error!(
+                target: "victory_gpu::dxr",
+                index, category, severity, id, description = %description,
+                "dxr: InfoQueue error after first BLAS build"
+            );
+        } else {
+            tracing::warn!(
+                target: "victory_gpu::dxr",
+                index, category, severity, id, description = %description,
+                "dxr: InfoQueue message after first BLAS build"
+            );
+        }
+    }
+    unsafe { queue.ClearStoredMessages() };
+    tracing::warn!(
+        target: "victory_gpu::dxr",
+        "dxr: InfoQueue drained after first BLAS build"
+    );
+}
+
 fn sanitize_tlas_flags(raw: u32) -> u32 {
     const ALLOW_UPDATE: u32 =
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
@@ -3285,6 +3402,7 @@ fn replay_blas(
     let (topo_hash, source_hash) = geometry_hashes(&geoms);
     let sanitized = sanitize_blas_flags(flags);
     let traced = rt_trace();
+    let device = state.core.as_ref().unwrap().device.clone();
     let mut first_geom = None;
     let mut descriptions = Vec::with_capacity(geoms.len());
     let mut has_active = false;
@@ -3508,11 +3626,13 @@ fn replay_blas(
         update.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
             (sanitized | allow | perform) as i32,
         );
+        probe_first_build(&device, false);
         let (scratch_va, scratch_bytes, scratch_resource) = state
             .core
             .as_ref()
             .unwrap()
             .build_update_into(list, &update, old.va, old.va)?;
+        probe_first_build(&device, true);
         if traced {
             trace_blas(
                 dest,
@@ -3538,14 +3658,15 @@ fn replay_blas(
     }
     let info = state.core.as_ref().unwrap().prebuild(&inputs)?;
     let need = align_as(info.ResultDataMaxSizeInBytes);
-    let device = state.core.as_ref().unwrap().device.clone();
     let allocated = state.slabs.alloc(&device, SlabTier::TransientDynamicTlas, need);
     let (result, slice, dest_va) = match allocated {
         Some(allocated) => allocated,
         None => {
             // A slab could not be made: keep the old committed-resource path
             // rather than dropping the build entirely.
+            probe_first_build(&device, false);
             let built = state.core.as_ref().unwrap().build(list, &inputs)?;
+            probe_first_build(&device, true);
             let (va, bytes, resource, scratch_va, scratch_bytes, scratch_resource) =
                 built.into_parts();
             if traced {
@@ -3569,11 +3690,13 @@ fn replay_blas(
             return Ok(());
         }
     };
+    probe_first_build(&device, false);
     let (scratch_va, scratch_bytes, scratch_resource) = state
         .core
         .as_ref()
         .unwrap()
         .build_into(list, &inputs, dest_va)?;
+    probe_first_build(&device, true);
     if traced {
         trace_blas(
             dest,
@@ -3685,11 +3808,13 @@ fn replay_static_extract(
         info,
         readback,
     });
+    probe_first_build(&device, false);
     let (scratch_va, scratch_bytes, scratch_resource) = state
         .core
         .as_ref()
         .unwrap()
         .build_with_postbuild_into(list, &inputs, dest_va, info_va)?;
+    probe_first_build(&device, true);
     let _ = state.pool.defer(scratch_va, scratch_bytes, "static scratch", 1);
     sub.resources.push(scratch_resource);
     register_built(
@@ -4051,7 +4176,19 @@ pub(crate) fn record_submission(
     schedule_epoch_readback(state, &list4, &mut sub);
     schedule_compact_copies(&list4, &mut sub);
     // SAFETY: every recorded build has finished; the list is closed once.
-    if unsafe { list4.Close() }.is_err() {
+    let close = unsafe { list4.Close() };
+    if infoqueue_probe()
+        && PROBE_PHASE.load(Relaxed) == 2
+        && PROBE_PHASE.compare_exchange(2, 3, Relaxed, Relaxed).is_ok()
+    {
+        tracing::warn!(
+            target: "victory_gpu::dxr",
+            close_hr = %probe_hr(&close),
+            device_removed = %probe_hr(&unsafe { device.GetDeviceRemovedReason() }),
+            "dxr: Close / device-removed reason after first BLAS submission"
+        );
+    }
+    if close.is_err() {
         return false;
     }
     let Ok(cmd) = list.cast::<ID3D12CommandList>() else { return false };
