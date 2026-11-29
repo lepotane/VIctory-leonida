@@ -124,7 +124,8 @@ pub fn suppress_builder() -> bool {
 /// string `"1"` enables a switch, never a bare presence or `"true"`/`"01"`.
 fn ab_switch_value(name: &str, value: Option<&OsStr>) -> bool {
     match name {
-        "VICTORY_DXR_NO_CROSS_QUEUE"
+        "VICTORY_DXR_NO_HOST"
+        | "VICTORY_DXR_NO_CROSS_QUEUE"
         | "VICTORY_DXR_NO_RTAS_SRV"
         | "VICTORY_DXR_NO_EMPTY_TLAS" => enabled_by(value),
         _ => false,
@@ -135,6 +136,16 @@ fn ab_switch_value(name: &str, value: Option<&OsStr>) -> bool {
 /// lifetime. An unknown name is never enabled.
 fn ab_switch(name: &str) -> bool {
     ab_switch_value(name, std::env::var_os(name).as_deref())
+}
+
+/// Skips the entire host-side DXR activation. With this switch on no device
+/// interface is queried, no `DxrCore` is made, no empty TLAS is built and no
+/// cross-queue is created, while the shader-side `VICTORY_DXR` flag stays as
+/// requested. This is the A/B split between the host COM path and the shader
+/// path; off by default.
+pub(crate) fn no_host() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| ab_switch("VICTORY_DXR_NO_HOST"))
 }
 
 /// Skips creating and using the compute-side cross-queue fence path. The
@@ -308,6 +319,9 @@ static GATE: SubmissionGate = SubmissionGate::new();
 /// Claims the calling thread as the submission thread. Call once before the
 /// first submission; recording threads never call it.
 pub fn bind_submission_thread() -> bool {
+    if no_host() {
+        return false;
+    }
     GATE.claim()
 }
 
@@ -2499,6 +2513,7 @@ fn bump(counter: usize) {
 /// state lock, so an opt-out run never touches a device interface.
 pub fn enabled() -> bool {
     requested()
+        && !no_host()
         && STATE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4392,6 +4407,9 @@ pub(crate) fn cross_queue_sync(direct: &ID3D12CommandQueue) {
 /// The host has waited for `fence`: only now may this submission's buffers
 /// and command allocator be dropped.
 pub(crate) fn finish(fence: u64) {
+    if no_host() {
+        return;
+    }
     let mut guard = lock_runtime();
     let Some(state) = guard.as_mut() else { return };
     while state.pending.first().is_some_and(|sub| sub.fence <= fence) {
@@ -4608,6 +4626,7 @@ mod tests {
     #[test]
     fn ab_switches_only_open_on_the_exact_value_one() {
         for name in [
+            "VICTORY_DXR_NO_HOST",
             "VICTORY_DXR_NO_CROSS_QUEUE",
             "VICTORY_DXR_NO_RTAS_SRV",
             "VICTORY_DXR_NO_EMPTY_TLAS",
@@ -4636,6 +4655,7 @@ mod tests {
         assert!(!suppress_builder(), "dual-run is the default");
         assert!(!no_cross_queue(), "cross-queue path is on by default");
         assert!(!no_rtas_srv(), "RTAS descriptor paths are on by default");
+        assert!(!no_host(), "host activation is on by default");
         assert!(!no_empty_tlas(), "empty TLAS build is on by default");
         assert!(!enabled(), "no device is queried when the switch is off");
         assert!(tlas_srv(0x1000).is_none());

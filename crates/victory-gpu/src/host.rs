@@ -836,7 +836,7 @@ pub(crate) fn host() -> Option<&'static Host> {
         Ok(host) => {
             // Native acceleration structures are opt-in. With the switch off
             // no device interface is queried and no extra work is created.
-            if crate::dxr::requested() {
+            if crate::dxr::requested() && !crate::dxr::no_host() {
                 let _ = host.raytracing_tier_1_1();
                 crate::dxr::activate(&host.device, &host.queue);
             }
